@@ -1,0 +1,13 @@
+{
+  "iconDefinitions": {
+    "verity": {
+      "iconPath": "./verity.svg"
+    }
+  },
+  "fileExtensions": {
+    "verity": "verity"
+  },
+  "languageIds": {
+    "verity": "verity"
+  }
+}

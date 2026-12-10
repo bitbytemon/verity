@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Verity compact wordmark</title>
+  <path d="M12 0H52A12 12 0 0 1 64 12V52A12 12 0 0 1 52 64H12A12 12 0 0 1 0 52V12A12 12 0 0 1 12 0Z" fill="#071711"/>
+  <path fill="#10B981" fill-rule="evenodd" d="M6 54V10H18L24 13L27 18V26L24 31L18 34H14V54ZM14 20V27H18L21 25V22L18 20Z"/>
+  <path fill="#10B981" d="M29 19H35L38 27L41 19H47L40 35L38 42L35 49H28V44H33L35 39L31 31Z"/>
+  <path fill="#10B981" d="M48 15H50V18H53V20H50V23H48V20H45V18H48Z"/>
+  <path fill="#10B981" d="M58 15H60V18H63V20H60V23H58V20H55V18H58Z"/>
+</svg>

@@ -1,0 +1,53 @@
+"""`dict[str, Any]`: the second dict instantiation, whose items are tagged."""
+
+REGISTRY: dict[str, Any] = {}
+
+
+def put(table: dict[str, Any], key: str, value: Any) -> None:
+    """Store `value` under `key`."""
+    table[key] = value
+
+
+def size(table: dict[str, Any]) -> int:
+    return len(table)
+
+
+def has(table: dict[str, Any], key: str) -> bool:
+    return key in table
+
+
+def describe(table: dict[str, Any], key: str) -> str:
+    return str(table[key])
+
+
+print(size(REGISTRY))
+put(REGISTRY, "count", 3)
+put(REGISTRY, "name", "verity")
+put(REGISTRY, "ratio", 1.5)
+put(REGISTRY, "ready", True)
+put(REGISTRY, "nothing", None)
+print(size(REGISTRY))
+print(REGISTRY["count"])
+print(REGISTRY["name"])
+print(REGISTRY["ratio"])
+print(REGISTRY["ready"])
+print(REGISTRY["nothing"])
+print(describe(REGISTRY, "name"))
+print(has(REGISTRY, "count"))
+print(has(REGISTRY, "missing"))
+print("missing" not in REGISTRY)
+print(REGISTRY)
+
+for key in REGISTRY:
+    print(key)
+
+# A display with a non-`int` item is a `dict[str, Any]`; one whose items are all
+# `int` stays the `dict[str, int]` of the first instantiation.
+FLAGS: dict[str, Any] = {"on": 1, "name": "verity"}
+print(FLAGS)
+print(len(FLAGS))
+print(FLAGS["name"])
+
+counts: dict[str, int] = {"one": 1, "two": 2}
+print(counts)
+print(counts["two"])

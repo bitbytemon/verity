@@ -1,0 +1,122 @@
+{
+  "name": "verity",
+  "displayName": "Verity",
+  "description": "Verity language support: verified diagnostics, hover and formatting for .vty sources.",
+  "version": "0.1.0",
+  "publisher": "verity",
+  "license": "MIT",
+  "icon": "icons/verity-icon.png",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Themes"
+  ],
+  "keywords": [
+    "verity",
+    "compiler",
+    "statically-typed",
+    "language-server",
+    "verification"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onLanguage:verity"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "verity",
+        "aliases": [
+          "Verity",
+          "verity"
+        ],
+        "extensions": [
+          ".vty"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/verity.svg",
+          "dark": "./icons/verity.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "verity",
+        "scopeName": "source.vty",
+        "path": "./syntaxes/verity.tmLanguage.json"
+      }
+    ],
+    "themes": [
+      {
+        "id": "verity-emerald-dark",
+        "label": "Verity Emerald Dark",
+        "uiTheme": "vs-dark",
+        "path": "./themes/verity-emerald-dark-color-theme.json"
+      },
+      {
+        "id": "verity-emerald-light",
+        "label": "Verity Emerald Light",
+        "uiTheme": "vs",
+        "path": "./themes/verity-emerald-light-color-theme.json"
+      }
+    ],
+    "iconThemes": [
+      {
+        "id": "verity-file-icons",
+        "label": "Verity File Icons",
+        "path": "./icons/verity-icon-theme.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "verity.restartServer",
+        "title": "Verity: Restart Language Server"
+      },
+      {
+        "command": "verity.showOutput",
+        "title": "Verity: Show Language Server Output"
+      }
+    ],
+    "configuration": {
+      "title": "Verity",
+      "properties": {
+        "verity.lsp.executable": {
+          "type": "string",
+          "default": "verity",
+          "scope": "window",
+          "description": "Command that starts the Verity language server. Point it at a virtualenv shim or a wrapper script when 'verity' is not on PATH."
+        },
+        "verity.lsp.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "scope": "window",
+          "description": "Arguments passed to 'verity.lsp.executable' to start the server in stdio mode."
+        },
+        "verity.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "scope": "window",
+          "description": "Log the JSON-RPC traffic with the language server to the Verity output channel."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "package": "npx --yes @vscode/vsce package --allow-missing-repository --skip-license"
+  }
+}

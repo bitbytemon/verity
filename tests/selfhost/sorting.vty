@@ -1,0 +1,38 @@
+"""An in-place sort over a sequence handle."""
+
+
+def sort_names(items: int) -> None:
+    """Sort the strings in `items` in place, lowest first."""
+    count: int = sequence_len(items)
+    outer: int = 0
+    while outer < count:
+        inner: int = 0
+        while inner < count - 1 - outer:
+            left: str = sequence_get(items, inner)
+            right: str = sequence_get(items, inner + 1)
+            if right < left:
+                sequence_set(items, inner, right)
+                sequence_set(items, inner + 1, left)
+            inner = inner + 1
+        outer = outer + 1
+
+
+def describe(items: int) -> str:
+    """`items` as one comma separated string."""
+    return sequence_join(items, ", ")
+
+
+names: int = sequence_new()
+sequence_push(names, "gamma")
+sequence_push(names, "alpha")
+sequence_push(names, "delta")
+sequence_push(names, "beta")
+print("before: " + describe(names))
+sort_names(names)
+print("after: " + describe(names))
+print("first: " + sequence_get(names, 0))
+print("last: " + sequence_get(names, sequence_len(names) - 1))
+
+empty: int = sequence_new()
+print("empty: [" + describe(empty) + "]")
+print("empty count: " + str(sequence_len(empty)))

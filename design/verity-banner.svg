@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 440" role="img" aria-labelledby="title description">
+  <title id="title">Verity</title>
+  <desc id="description">A statically typed, verified language and compiler toolchain.</desc>
+  <rect width="1600" height="440" rx="24" fill="#071711"/>
+  <path d="M0 365H1600" stroke="#163126" stroke-width="1"/>
+  <path d="M1200 0L1600 260M1320 0L1600 180M1450 0L1600 100" fill="none" stroke="#10B981" stroke-opacity=".08"/>
+  <g id="verity-mark" transform="translate(88 100) scale(3.5)">
+    <path d="M5 8H19L32 38L45 8H59L37 54Q32 60 27 54Z" fill="#10B981"/>
+    <rect x="5" y="8" width="14" height="10" rx="3" fill="#10B981"/>
+    <rect x="45" y="8" width="14" height="10" rx="3" fill="#10B981"/>
+    <rect x="27" y="49" width="10" height="10" rx="3" fill="#10B981"/>
+  </g>
+  <path d="M77 179l3 7 7 3-7 3-3 7-3-7-7-3 7-3zM303 129l2 5 5 2-5 2-2 5-2-5-5-2 5-2z" fill="#34D399" opacity=".8"/>
+  <circle cx="87" cy="271" r="3" fill="#10B981"/>
+  <circle cx="300" cy="201" r="2" fill="#10B981" opacity=".7"/>
+  <g font-family="Inter, Segoe UI, sans-serif">
+    <text x="390" y="132" fill="#10B981" font-size="17" font-weight="700" letter-spacing="5">LANGUAGE · VERIFICATION · TOOLCHAIN</text>
+    <text x="384" y="245" fill="#F0FFF7" font-size="102" font-weight="700" letter-spacing="-5">Verity</text>
+    <text x="390" y="296" fill="#B5CFC1" font-size="24">A statically typed language with verification built in.</text>
+  </g>
+  <path d="M1050 94V346" stroke="#31523F" stroke-width="1"/>
+  <g font-family="Inter, Segoe UI, sans-serif" font-size="18" font-weight="600" letter-spacing="2">
+    <rect x="1110" y="137" width="10" height="10" rx="2" fill="#10B981"/>
+    <text x="1140" y="150" fill="#E4F4EB">STATICALLY TYPED</text>
+    <rect x="1110" y="204" width="10" height="10" rx="2" fill="#10B981"/>
+    <text x="1140" y="217" fill="#E4F4EB">VERIFICATION BUILT IN</text>
+    <rect x="1110" y="271" width="10" height="10" rx="2" fill="#10B981"/>
+    <text x="1140" y="284" fill="#E4F4EB">NATIVE TOOLCHAIN</text>
+  </g>
+  <text x="88" y="390" fill="#719383" font-family="Inter, Segoe UI, sans-serif" font-size="14" letter-spacing="3">BUILT FOR CLARITY. DESIGNED FOR CORRECTNESS.</text>
+</svg>

@@ -1,0 +1,252 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Verity",
+  "scopeName": "source.vty",
+  "fileTypes": [
+    "verity"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#decorators"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#builtins"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#calls"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.vty",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.vty",
+          "begin": "(\"\"\"|''')",
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.string.begin.vty"
+            }
+          },
+          "end": "\\1",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.string.end.vty"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.vty",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.vty",
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.vty"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.vty"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.vty",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.vty",
+          "begin": "'",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.vty"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.vty"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.vty",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        {
+          "name": "meta.decorator.vty",
+          "begin": "^\\s*(@)\\s*([A-Za-z_][A-Za-z0-9_.]*)",
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.decorator.vty"
+            },
+            "2": {
+              "name": "entity.name.function.decorator.vty"
+            }
+          },
+          "end": "$"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.function.vty"
+            },
+            "2": {
+              "name": "entity.name.function.vty"
+            }
+          }
+        },
+        {
+          "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.vty"
+            },
+            "2": {
+              "name": "entity.name.type.class.vty"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.vty",
+          "match": "\\b(if|elif|else|for|while|break|continue|return|with|as|raise|assert|pass|global|nonlocal|lambda)\\b"
+        },
+        {
+          "name": "keyword.operator.word.vty",
+          "match": "\\b(and|or|not|in|is)\\b"
+        },
+        {
+          "name": "keyword.other.import.vty",
+          "match": "\\b(import|from)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.vty",
+          "match": "\\b(True|False|None|Ellipsis)\\b"
+        },
+        {
+          "name": "constant.numeric.vty",
+          "match": "\\b\\d+(\\.\\d+)?\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.builtin.vty",
+          "match": "\\b(int|float|bool|str|list|dict|tuple|set|object|type|Any|Self|CodeObject|Instruction|Opcode|Param)\\b"
+        },
+        {
+          "name": "support.class.vty",
+          "match": "\\b(Option|Result|Some|Nothing|Ok|Err|State|Violation|VerificationScope)\\b"
+        },
+        {
+          "name": "entity.name.type.vty",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.vty",
+          "match": "\\b(abs|all|any|argc|argument|bool|chr|classmethod|dict|enumerate|env_var|exit_with|file_exists|float|int|isinstance|len|list|max|min|open|ord|print|print_error|range|read_text|repr|reversed|round|run_command|set|sorted|staticmethod|str|sum|super|text_find|text_ord|text_strip|tuple|write_text|zip)\\b"
+        },
+        {
+          "name": "support.function.primitive.vty",
+          "match": "\\b(append_text|binary_stdio|buffer_append|buffer_append_char|buffer_append_line|buffer_clear|buffer_len|buffer_new|buffer_text|file_close|file_eof|file_flush|file_open|file_read|file_read_line|file_size|file_write|make_directory|read_stdin|read_stdin_line|remove_file|sequence_clear|sequence_get|sequence_join|sequence_len|sequence_new|sequence_push|sequence_set|table_clear|table_delete|table_get|table_has|table_key_at|table_len|table_new|table_set|table_value_at|text_count|text_endswith|text_is_alnum|text_is_alpha|text_is_digit|text_is_space|text_lines|text_lower|text_lstrip|text_replace|text_rfind|text_rstrip|text_slice|text_split|text_startswith|text_upper|write_stdout)\\b"
+        },
+        {
+          "name": "support.function.ambient.vty",
+          "match": "\\b(verification_scope|tactic|invariant)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.annotation.vty",
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.arithmetic.vty",
+          "match": "\\*\\*|//|[+\\-*/%]"
+        },
+        {
+          "name": "keyword.operator.comparison.vty",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.assignment.vty",
+          "match": "=(?!=)"
+        },
+        {
+          "name": "keyword.operator.bitwise.vty",
+          "match": "[|&^~]"
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "name": "support.function.vty",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    }
+  }
+}

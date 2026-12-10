@@ -1,0 +1,67 @@
+"""`isinstance()` is a comparison with the kind a value carries.
+
+A value whose kind the driver has already resolved answers where the call stands
+-- and `run` answers the same way, since it keeps every value as text -- while an
+`Any` really does change at run time, so there the tag it carries is compared.
+A record is decided the first way: the prescan numbered its class, so a base it
+inherits from answers too, and a `bool` answers `int` because it subclasses it.
+"""
+
+
+class Shape:
+    name: str
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def describe(self) -> str:
+        return "shape " + self.name
+
+
+class Square(Shape):
+    side: int
+
+    def __init__(self, side: int) -> None:
+        self.name = "square"
+        self.side = side
+
+
+def kind_of(value: Any) -> str:
+    """Name the kind `value` carries right now."""
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    return "other"
+
+
+mixed: list[Any] = []
+mixed.append(1)
+mixed.append("two")
+mixed.append(True)
+mixed.append(2.5)
+mixed.append(None)
+
+# The tag is what the loop reads: the same `Any` walks all five kinds.
+for value in mixed:
+    print(kind_of(value))
+
+number: int = 3
+label: str = "three"
+square: Square = Square(4)
+
+print(str(isinstance(number, int)))
+print(str(isinstance(number, float)))
+print(str(isinstance(label, str)))
+print(str(isinstance(label, int)))
+print(str(isinstance(square, Square)))
+print(str(isinstance(square, Shape)))
+print(str(isinstance(number, Square)))
+print(str(isinstance(True, int)))
+print(str(isinstance(1, bool)))
+print(str(not isinstance(label, int)))
+print(square.describe())

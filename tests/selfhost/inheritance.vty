@@ -1,0 +1,79 @@
+"""A class that inherits: composed fields, base methods and a base `__init__`."""
+
+
+class Node:
+    """The base class: the fields and methods every node shares."""
+
+    kind: str
+    line: int
+
+    def __init__(self, kind: str, line: int) -> None:
+        self.kind = kind
+        self.line = line
+
+    def where(self) -> str:
+        return self.kind + "@" + str(self.line)
+
+    def shift(self, step: int) -> None:
+        self.line = self.line + step
+
+
+class Module(Node):
+    """A subclass: the base's fields first, then the ones it adds."""
+
+    body: list[Any]
+
+    def __init__(self, line: int) -> None:
+        Node.__init__(self, "Module", line)
+        self.body = []
+
+    def tag(self) -> str:
+        return text_upper(self.kind)
+
+
+class Decorated(Module):
+    """A third level, so a base conversion has to reach two classes up."""
+
+    note: str
+
+    def __init__(self, line: int, note: str) -> None:
+        Module.__init__(self, line)
+        self.note = note
+
+
+def described(node: Node) -> str:
+    """A base-typed parameter takes an instance of any subclass."""
+    return node.where() + "/" + node.kind
+
+
+def bumped(node: Node, step: int) -> str:
+    """A base method, called through a base-typed parameter, changes the record."""
+    node.shift(step)
+    return node.where()
+
+
+module: Module = Module(4)
+print(module.kind)
+print(module.line)
+print(module.where())
+print(module.tag())
+print(described(module))
+print(bumped(module, 6))
+
+items: list[Any] = module.body
+items.append("x")
+items.append(1)
+module.body = items
+print(len(module.body))
+
+module.line = 20
+print(module.where())
+
+decorated: Decorated = Decorated(30, "note")
+print(decorated.where())
+print(decorated.tag())
+print(decorated.note)
+print(decorated.line)
+print(str(decorated))
+print(decorated == decorated)
+print(described(decorated))

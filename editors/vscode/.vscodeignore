@@ -1,0 +1,5 @@
+# Files that are not needed inside the packaged .vsix.
+.vscode/**
+node_modules/**
+**/*.map
+*.vsix

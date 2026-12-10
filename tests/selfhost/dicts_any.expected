@@ -1,0 +1,22 @@
+0
+5
+3
+verity
+1.5
+True
+None
+verity
+True
+False
+True
+{'count': 3, 'name': 'verity', 'ratio': 1.5, 'ready': True, 'nothing': None}
+count
+name
+ratio
+ready
+nothing
+{'on': 1, 'name': 'verity'}
+2
+verity
+{'one': 1, 'two': 2}
+2

@@ -1,0 +1,46 @@
+"""Conditionals, loops, and boolean operators."""
+
+
+def classify(value: int) -> str:
+    """Describe `value` by its sign and its parity."""
+    if value == 0:
+        return "zero"
+    if value < 0:
+        return "negative"
+    if value % 2 == 0:
+        return "positive even"
+    return "positive odd"
+
+
+index: int = -2
+while index <= 2:
+    print(str(index) + ": " + classify(index))
+    index = index + 1
+
+pairs: int = 0
+outer: int = 1
+while outer <= 3:
+    inner: int = 1
+    while inner <= 3:
+        if inner == 2:
+            inner = inner + 1
+            continue
+        pairs = pairs + 1
+        print("pair " + str(outer) + "," + str(inner))
+        inner = inner + 1
+    outer = outer + 1
+print("pairs = " + str(pairs))
+
+stopped: int = 0
+while True:
+    stopped = stopped + 1
+    if stopped == 3:
+        break
+print("stopped at " + str(stopped))
+
+print("either = " + str(2 > 1 or 1 > 2))
+print("both = " + str(2 > 1 and 1 > 2))
+print("neither = " + str(not 2 > 1))
+print("equal = " + str("abc" == "abc"))
+label: str = "even" if 4 % 2 == 0 else "odd"
+print("label = " + label)

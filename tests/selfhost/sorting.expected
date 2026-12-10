@@ -1,0 +1,6 @@
+before: gamma, alpha, delta, beta
+after: alpha, beta, delta, gamma
+first: alpha
+last: gamma
+empty: []
+empty count: 0

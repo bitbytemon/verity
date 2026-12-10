@@ -1,0 +1,118 @@
+"""`str` methods, container methods, and keyword arguments.
+
+Every method here is one runtime helper, so a string answers the sixteen names
+the driver lowers; a list is changed where it stands, because a field already
+holds the handle the helper wants and no field has to be read into a name
+first; and an argument may name the parameter it fills, as long as it names the
+one at that position.
+"""
+
+
+def describe(name: str, count: int, sep: str) -> str:
+    """Answer `name`, `sep` and `count` joined, so the parameter order shows."""
+    return name + sep + str(count)
+
+
+class Bag:
+    items: list[Any]
+    names: list[str]
+    notes: list[Any]
+
+    def __init__(self) -> None:
+        self.items = []
+        self.names = []
+        self.notes = []
+
+    def add(self, item: Any) -> None:
+        self.items.append(item)
+
+    def size(self) -> int:
+        return len(self.items)
+
+    def label(self, sep: str) -> str:
+        return sep.join(self.names)
+
+    def summary(self, sep: str) -> str:
+        return sep.join(self.notes)
+
+
+line: str = "  Step 3 of 10  "
+trimmed: str = line.strip()
+print(trimmed)
+print(trimmed.upper())
+print(trimmed.lower())
+print(str(trimmed.find("3")))
+print(str(trimmed.count(" ")))
+print(str(trimmed.startswith("Step")))
+print(str(trimmed.endswith("10")))
+print(str("12345".isdigit()))
+print(str("abc".isalpha()))
+print(str("a1".isalnum()))
+print(str("   ".isspace()))
+print(trimmed.replace("3", "two"))
+
+parts: list[str] = trimmed.split(" ")
+print(str(len(parts)))
+print(parts[1])
+print("-".join(parts))
+
+bag: Bag = Bag()
+bag.add(1)
+bag.add("two")
+bag.add(True)
+print(str(bag.size()))
+print(str(bag.items[0]))
+print(str(bag.items[2]))
+bag.items.pop()
+print(str(bag.size()))
+bag.names.append("alpha")
+bag.names.append("beta")
+print(bag.label(", "))
+print(bag.names.pop())
+print(str(len(bag.names)))
+bag.notes.append("first")
+bag.notes.append("second")
+print(bag.summary(" / "))
+bag.items.clear()
+print(str(bag.size()))
+print(describe(name="count", count=bag.size(), sep=" = "))
+
+# `pop()` names the last item with `-1`; `pop(0)` removes the first, and the
+# statement form changes the list where it stands exactly as the expression
+# form does.
+parts.pop(0)
+print(str(len(parts)))
+print(parts[0])
+print(bag.names.pop(0))
+print(str(len(bag.names)))
+
+# The two ends are trimmed by their own helpers, and `rfind()` searches from
+# the far end -- the one difference from `find()` the driver does not spell.
+padded: str = "  padded  "
+print(padded.lstrip() + "|")
+print(padded.rstrip() + "|")
+print(str(padded.rfind("d")))
+print(str(padded.find("p")))
+
+# A tuple is joined through the same helper as a list, since a tuple's record
+# is the sequence record a list holds a handle to.
+pair_names: tuple[str, ...] = ("one", "two")
+print(" ".join(pair_names))
+
+
+class Step:
+    opcode: str
+    argument: int
+
+    def __init__(self, opcode: str, argument: int) -> None:
+        self.opcode = opcode
+        self.argument = argument
+
+    def render(self) -> str:
+        return self.opcode + " " + str(self.argument)
+
+
+# A class names its parameters too, so a construction fills them by name in the
+# order `__init__` declares them.
+step: Step = Step(opcode="LOAD", argument=3)
+print(step.render())

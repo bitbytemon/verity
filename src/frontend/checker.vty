@@ -1,0 +1,2432 @@
+"""The self-hosted checker: scopes, annotations and diagnostics.
+
+This is the second stage of the bootstrap frontend.  It walks the node
+vocabulary of :mod:`verity.bootstrap.ast` and reports the structural problems a
+Verity module can have before it is lowered:
+
+``VRT110``
+    a parameter or return annotation is missing;
+``VRT130``
+    a name is used before anything binds it;
+``VRT140``
+    an annotation is not a type expression;
+``VRT150``
+    a definition is declared twice in the same scope;
+``VRT260``
+    a construct outside the verified subset is used;
+``VRT290``
+    ``@tactic``/``@invariant`` is applied to an unusable function.
+
+The passes are deliberately split: :meth:`Checker.declare` collects every name a
+module (or function body) binds, so forward references resolve, and
+:meth:`Checker.visit` then walks the bodies with that scope in hand.  Reports are
+values (:class:`CheckReport`), never exceptions, so the frontend can turn a
+failure into ``Err(message)``.
+
+Expression typing covers assignments, calls, operators, control-flow conditions,
+container indexing and local class members. The checker deliberately reports
+``Any`` for expressions outside that implemented subset; additional parity work
+is tracked by the bootstrap tests.
+
+The module also registers an ``@invariant`` predicate over the verdicts it
+produces and exposes :func:`analyse` as the ``@tactic`` the pipeline drives.
+"""
+
+from verity.adt import Result
+from verity.dag import State, invariant, tactic
+
+#: A required annotation is missing.
+MISSING_ANNOTATION: str = "VRT110"
+#: A name is not bound anywhere in scope.
+UNDEFINED_NAME: str = "VRT130"
+#: An annotation is not a type expression the checker understands.
+UNSUPPORTED_ANNOTATION: str = "VRT140"
+#: The same name is declared twice in one scope.
+DUPLICATE_DEFINITION: str = "VRT150"
+#: A value does not match its annotation.
+ASSIGNMENT_MISMATCH: str = "VRT200"
+#: A value changes the inferred type of an existing local.
+REDEFINITION_MISMATCH: str = "VRT210"
+#: An operator cannot be applied to its operand types.
+OPERATOR_MISMATCH: str = "VRT220"
+#: A call argument does not match its parameter type.
+ARGUMENT_MISMATCH: str = "VRT230"
+#: A call has the wrong number of arguments.
+ARITY_MISMATCH: str = "VRT231"
+#: A return value does not match the function's annotation.
+RETURN_MISMATCH: str = "VRT240"
+#: A non-None function can fall through without returning.
+MISSING_RETURN: str = "VRT241"
+#: A condition is not known to be boolean.
+CONDITION_NOT_BOOL: str = "VRT250"
+#: A construct outside the verified subset was used.
+UNSUPPORTED_CONSTRUCT: str = "VRT260"
+#: An item index, key or assignment does not match its container.
+ITEM_MISMATCH: str = "VRT270"
+#: A known class does not declare the requested member.
+UNKNOWN_ATTRIBUTE: str = "VRT280"
+#: A native decorator is used on a function it cannot describe.
+BAD_DECORATOR: str = "VRT290"
+TACTIC_DECORATOR: str = "tactic"
+STATE: str = "State"
+
+#: Builtins resolved without an import: the verifiable name surface of
+#: ``verity.checker`` -- the callable builtins plus the builtin constants the
+#: frontend parses into literals (``Ellipsis``).
+BUILTINS: tuple[str, ...] = (
+    "abs",
+    "all",
+    "any",
+    "argc",
+    "argument",
+    "bool",
+    "chr",
+    "classmethod",
+    "dict",
+    "Ellipsis",
+    "enumerate",
+    "env_var",
+    "exit_with",
+    "file_exists",
+    "float",
+    "int",
+    "isinstance",
+    "len",
+    "list",
+    "max",
+    "min",
+    "open",
+    "ord",
+    "print",
+    "print_error",
+    "range",
+    "read_text",
+    "repr",
+    "reversed",
+    "round",
+    "run_command",
+    "set",
+    "sorted",
+    "str",
+    "sum",
+    "staticmethod",
+    "super",
+    "text_find",
+    "text_ord",
+    "text_strip",
+    "tuple",
+    "write_text",
+    "zip",
+)
+
+#: Native primitives (``verity.primitives``) resolved without an import.
+PRIMITIVES: tuple[str, ...] = (
+    "append_text",
+    "binary_stdio",
+    "buffer_append",
+    "buffer_append_char",
+    "buffer_append_line",
+    "buffer_clear",
+    "buffer_len",
+    "buffer_new",
+    "buffer_text",
+    "file_close",
+    "file_eof",
+    "file_flush",
+    "file_open",
+    "file_read",
+    "file_read_line",
+    "file_size",
+    "file_write",
+    "make_directory",
+    "read_stdin",
+    "read_stdin_line",
+    "remove_file",
+    "sequence_clear",
+    "sequence_get",
+    "sequence_join",
+    "sequence_len",
+    "sequence_new",
+    "sequence_push",
+    "sequence_set",
+    "table_clear",
+    "table_delete",
+    "table_get",
+    "table_has",
+    "table_key_at",
+    "table_len",
+    "table_new",
+    "table_set",
+    "table_value_at",
+    "text_count",
+    "text_endswith",
+    "text_is_alnum",
+    "text_is_alpha",
+    "text_is_digit",
+    "text_is_space",
+    "text_lines",
+    "text_lower",
+    "text_lstrip",
+    "text_replace",
+    "text_rfind",
+    "text_rstrip",
+    "text_slice",
+    "text_split",
+    "text_startswith",
+    "text_upper",
+    "write_stdout",
+)
+
+# Native primitive signatures use `i`, `s`, `b`, and `u` for int, str, bool,
+# and None. Entries are kept in step with `verity.primitives`.
+NATIVE_SIGNATURES: str = (
+    "buffer_new=>i;"
+    "buffer_append=is>u;"
+    "buffer_append_char=ii>u;"
+    "buffer_append_line=is>u;"
+    "buffer_clear=i>u;"
+    "buffer_len=i>i;"
+    "buffer_text=i>s;"
+    "sequence_new=>i;"
+    "sequence_push=is>u;"
+    "sequence_len=i>i;"
+    "sequence_get=ii>s;"
+    "sequence_set=iis>u;"
+    "sequence_clear=i>u;"
+    "sequence_join=is>s;"
+    "table_new=>i;"
+    "table_set=iss>u;"
+    "table_get=is>s;"
+    "table_has=is>b;"
+    "table_delete=is>b;"
+    "table_len=i>i;"
+    "table_key_at=ii>s;"
+    "table_value_at=ii>s;"
+    "table_clear=i>u;"
+    "text_slice=sii>s;"
+    "text_rfind=ss>i;"
+    "text_count=ss>i;"
+    "text_replace=sss>s;"
+    "text_upper=s>s;"
+    "text_lower=s>s;"
+    "text_lstrip=s>s;"
+    "text_rstrip=s>s;"
+    "text_startswith=ss>b;"
+    "text_endswith=ss>b;"
+    "text_is_space=s>b;"
+    "text_is_digit=s>b;"
+    "text_is_alpha=s>b;"
+    "text_is_alnum=s>b;"
+    "text_split=ss>i;"
+    "text_lines=s>i;"
+    "file_open=ss>i;"
+    "file_read=i>s;"
+    "file_read_line=i>s;"
+    "file_eof=i>b;"
+    "file_write=is>b;"
+    "file_flush=i>b;"
+    "file_close=i>b;"
+    "append_text=ss>b;"
+    "file_size=s>i;"
+    "remove_file=s>b;"
+    "make_directory=s>b;"
+    "read_stdin_line=>s;"
+    "read_stdin=i>s;"
+    "write_stdout=s>u;"
+    "binary_stdio=>u;"
+)
+
+#: Names the runtime injects before a module executes.
+AMBIENT: tuple[str, ...] = (
+    "Option",
+    "Result",
+    "Some",
+    "Nothing",
+    "Ok",
+    "Err",
+    "VerificationScope",
+    "verification_scope",
+    "State",
+    "Violation",
+    "tactic",
+    "invariant",
+    "__name__",
+    "__file__",
+)
+
+#: Annotation names that are types even when nothing binds them.
+TYPE_NAMES: tuple[str, ...] = (
+    "Any",
+    "None",
+    "object",
+    "type",
+    "Self",
+    "CodeObject",
+    "Instruction",
+    "Opcode",
+    "Param",
+)
+
+#: Decorators whose contract is checked by :meth:`Checker.check_decorators`.
+NATIVE_DECORATORS: tuple[str, ...] = ("tactic", "invariant")
+
+
+class Diagnostic:
+    """One located check diagnostic."""
+
+    code: str
+    message: str
+    line: int
+    column: int
+
+    def __init__(self, code: str, message: str, line: int, column: int) -> None:
+        self.code = code
+        self.message = message
+        self.line = line
+        self.column = column
+
+    def render(self, path: str) -> str:
+        """Render the diagnostic as ``path:line:column: message [CODE]``."""
+        return (
+            path
+            + ":"
+            + str(self.line)
+            + ":"
+            + str(self.column)
+            + ": "
+            + self.message
+            + " ["
+            + self.code
+            + "]"
+        )
+
+
+def annotation_text(node: Any) -> str:
+    """Render a type annotation without consulting a checker scope."""
+    if node is None:
+        return "Any"
+    if node.kind == "Name":
+        return node.id
+    if node.kind == "Constant":
+        if node.value == Ellipsis:
+            return "..."
+        if node.value is None:
+            return "None"
+    if node.kind == "Subscript":
+        base: str = annotation_text(node.value)
+        if node.index.kind == "Tuple":
+            parts: list[str] = []
+            for item in node.index.elts:
+                parts.append(annotation_text(item))
+            if len(parts) == 2 and parts[1] == "...":
+                return base + "[" + parts[0] + ", ...]"
+            return base + "[" + ", ".join(parts) + "]"
+        return base + "[" + annotation_text(node.index) + "]"
+    if node.kind == "Tuple":
+        parts: list[str] = []
+        for item in node.elts:
+            parts.append(annotation_text(item))
+        return "tuple[" + ", ".join(parts) + "]"
+    if node.kind == "BinOp" and node.op == "|":
+        return annotation_text(node.left) + " | " + annotation_text(node.right)
+    if node.kind == "Attribute":
+        return annotation_text(node.value) + "." + node.attr
+    return "Any"
+
+
+def has_decorator(node: Any, name: str) -> bool:
+    """Return whether a definition has a named decorator."""
+    for decorator in node.decorators:
+        target: Any = decorator
+        if target.kind == "Call":
+            target = target.func
+        if target.kind == "Name" and target.id == name:
+            return True
+    return False
+
+
+class Names:
+    """The set of names visible in one scope."""
+
+    entries: dict[str, bool]
+    types: dict[str, str]
+    functions: dict[str, str]
+    members: dict[str, str]
+    bases: dict[str, str]
+    annotated: dict[str, bool]
+    class_name: str
+
+    def __init__(self) -> None:
+        self.entries = {}
+        self.types = {}
+        self.functions = {}
+        self.members = {}
+        self.bases = {}
+        self.annotated = {}
+        self.class_name = ""
+
+    def add(self, name: str) -> None:
+        """Make ``name`` visible."""
+        self.entries[name] = True
+
+    def mark_annotated(self, name: str) -> None:
+        """Record an explicit declaration for a module variable."""
+        self.annotated[name] = True
+
+    def is_annotated(self, name: str) -> bool:
+        """Return whether a module variable has an explicit annotation."""
+        return name in self.annotated
+
+    def has(self, name: str) -> bool:
+        """True when ``name`` is visible."""
+        return name in self.entries
+
+    def remove(self, name: str) -> None:
+        """Hide ``name`` again."""
+        if name in self.entries:
+            self.entries.pop(name)
+
+    def set_type(self, name: str, type_name: str) -> None:
+        """Record the statically known type of ``name``."""
+        self.types[name] = type_name
+
+    def type_of(self, name: str) -> str:
+        """Return the known type of ``name``, or ``Any``."""
+        if name in self.types:
+            return self.types[name]
+        return "Any"
+
+    def set_member(self, class_name: str, name: str, type_name: str) -> None:
+        """Record a declared field using its owning class as the key prefix."""
+        self.members[class_name + "." + name] = type_name
+
+    def set_bases(self, class_name: str, base_names: list[str]) -> None:
+        """Record direct bases in declaration order."""
+        self.bases[class_name] = ";".join(base_names)
+
+    def bases_of(self, class_name: str) -> list[str]:
+        """Return the direct bases of a class."""
+        if class_name in self.bases:
+            value: str = self.bases[class_name]
+            if value != "":
+                return value.split(";")
+        return []
+
+    def member_type(self, class_name: str, name: str) -> str:
+        """Return a declared field type, or the empty string if it is unknown."""
+        key: str = class_name + "." + name
+        if key in self.members:
+            return self.members[key]
+        for base_name in self.bases_of(class_name):
+            inherited: str = self.member_type(base_name, name)
+            if inherited != "":
+                return inherited
+        return ""
+
+    def method_of(self, class_name: str, name: str) -> str:
+        """Return a declared method, searching bases after the current class."""
+        key: str = class_name + "." + name
+        if key in self.functions:
+            return self.functions[key]
+        for base_name in self.bases_of(class_name):
+            inherited: str = self.method_of(base_name, name)
+            if inherited != "":
+                return inherited
+        return ""
+
+    def is_class(self, name: str) -> bool:
+        """Return whether ``name`` is a declared class in the visible scope."""
+        return name in self.types and self.types[name] == name
+
+    def is_subclass(self, child: str, parent: str) -> bool:
+        """Return whether ``child`` directly or transitively inherits ``parent``."""
+        for base_name in self.bases_of(child):
+            if base_name == parent or self.is_subclass(base_name, parent):
+                return True
+        return False
+
+    def set_function(self, name: str, node: Any) -> None:
+        """Record a function declaration for forward call checking."""
+        params: list[str] = []
+        for param in node.params:
+            required: str = "1"
+            if param.default is not None:
+                required = "0"
+            params.append(
+                param.name
+                + ":"
+                + annotation_text(param.annotation)
+                + ":"
+                + required
+                + ":"
+                + param.binding
+            )
+        is_tactic: str = "0"
+        for decorator in node.decorators:
+            target: Any = decorator
+            if target.kind == "Call":
+                target = target.func
+            if target.kind == "Name" and target.id == TACTIC_DECORATOR:
+                is_tactic = "1"
+        is_static: str = "0"
+        if has_decorator(node, "staticmethod"):
+            is_static = "1"
+        is_classmethod: str = "0"
+        if has_decorator(node, "classmethod"):
+            is_classmethod = "1"
+        is_receiver: str = "0"
+        if (
+            len(node.params) > 0
+            and not has_decorator(node, "staticmethod")
+            and (
+                node.params[0].name == "self"
+                or node.params[0].name == "cls"
+            )
+        ):
+            is_receiver = "1"
+        signature: str = str(len(params))
+        if len(params) > 0:
+            signature = signature + ";" + ";".join(params)
+        signature = (
+            signature
+            + ";"
+            + annotation_text(node.returns)
+            + ";"
+            + is_tactic
+            + ";"
+            + is_static
+            + ";"
+            + is_classmethod
+            + ";"
+            + is_receiver
+        )
+        self.functions[name] = signature
+
+    def function_of(self, name: str) -> str:
+        """Return the declaration of a visible function, if any."""
+        if name in self.functions:
+            return self.functions[name]
+        return ""
+
+    def copy(self) -> Any:
+        """Return an independent copy, used to enter a nested scope."""
+        clone: Any = Names()
+        for name in self.entries:
+            clone.add(name)
+        for name in self.types:
+            clone.set_type(name, self.types[name])
+        for name in self.functions:
+            clone.functions[name] = self.functions[name]
+        for name in self.members:
+            clone.members[name] = self.members[name]
+        for name in self.bases:
+            clone.bases[name] = self.bases[name]
+        for name in self.annotated:
+            clone.annotated[name] = self.annotated[name]
+        clone.class_name = self.class_name
+        return clone
+
+
+class CheckReport:
+    """Every diagnostic produced while checking one module."""
+
+    path: str
+    diagnostics: list[Any]
+    located: bool
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.diagnostics = []
+        self.located = True
+
+    def add(self, code: str, message: str, line: int, column: int) -> None:
+        """Record one located diagnostic."""
+        if line < 0 or column < 0:
+            self.located = False
+        self.diagnostics.append(Diagnostic(code, message, line, column))
+
+    def ok(self) -> bool:
+        """True when the module produced no diagnostic at all."""
+        return len(self.diagnostics) == 0
+
+    def errors(self) -> list[Any]:
+        """Every diagnostic, in source order."""
+        return self.diagnostics
+
+    def codes(self) -> list[Any]:
+        """The distinct diagnostic codes, in first-seen order."""
+        result: list[Any] = []
+        for item in self.diagnostics:
+            if item.code not in result:
+                result.append(item.code)
+        return result
+
+    def has(self, code: str) -> bool:
+        """True when at least one diagnostic carries ``code``."""
+        for item in self.diagnostics:
+            if item.code == code:
+                return True
+        return False
+
+    def count(self) -> int:
+        """Number of diagnostics."""
+        return len(self.diagnostics)
+
+    def format(self) -> str:
+        """Render every diagnostic on its own line."""
+        lines: list[Any] = []
+        for item in self.diagnostics:
+            lines.append(item.render(self.path))
+        return "\n".join(lines)
+
+    def sound(self) -> bool:
+        """True when the report's verdict and its diagnostics agree."""
+        if not self.located:
+            return False
+        return self.ok() == (self.count() == 0)
+
+
+class Checker:
+    """Walk one module and collect its diagnostics."""
+
+    path: str
+    report: Any
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.report = CheckReport(path)
+
+    # ------------------------------------------------------------ diagnostics
+
+    def error(self, code: str, message: str, node: Any) -> None:
+        """Record one diagnostic located at ``node``."""
+        line: int = 0
+        column: int = 0
+        if node is not None:
+            line = node.line
+            column = node.column
+        self.report.add(code, message, line, column)
+
+    def unsupported(self, node: Any, what: str) -> None:
+        """Record an unsupported-construct diagnostic."""
+        self.error(UNSUPPORTED_CONSTRUCT, "unsupported construct: " + what, node)
+
+    # ------------------------------------------------------------ entry point
+
+    def check(self, module: Any) -> Any:
+        """Check ``module`` and return its report."""
+        if module is None or module.kind != "Module":
+            self.error(UNSUPPORTED_CONSTRUCT, "expected a Module node", None)
+            return self.report
+        names: Any = Names()
+        for name in AMBIENT:
+            names.add(name)
+        self.collect_annotations(module.body, names)
+        self.declare(module.body, names, True)
+        self.visit(module.body, names, None)
+        return self.report
+
+    # --------------------------------------------------------- name collection
+
+    def collect_annotations(self, statements: list[Any], names: Any) -> None:
+        """Collect annotated module variables before checking any assignments."""
+        for node in statements:
+            if node.kind == "AnnAssign" and node.target.kind == "Name":
+                names.mark_annotated(node.target.id)
+            elif node.kind == "If":
+                self.collect_annotations(node.body, names)
+                self.collect_annotations(node.orelse, names)
+            elif node.kind == "With":
+                self.collect_annotations(node.body, names)
+
+    def declare(self, statements: list[Any], names: Any, duplicates: bool) -> None:
+        """Bind every name a block introduces into ``names``.
+
+        ``duplicates`` is only enabled for module-level blocks: shadowing a
+        module name inside a function or a class body is legal.
+        """
+        for node in statements:
+            kind: str = node.kind
+            if kind == "FunctionDef" or kind == "ClassDef":
+                self.declare_name(node, names, kind, duplicates)
+                if kind == "FunctionDef":
+                    names.set_function(node.name, node)
+                else:
+                    was_class: bool = names.is_class(node.name)
+                    names.set_type(node.name, node.name)
+                    base_names: list[str] = []
+                    for base in node.bases:
+                        if (
+                            base.kind == "Name"
+                            and base.id == node.name
+                            and not was_class
+                        ):
+                            self.error(
+                                UNDEFINED_NAME,
+                                "undefined base class '" + base.id + "'",
+                                base,
+                            )
+                        elif base.kind == "Name" and names.is_class(base.id):
+                            if base.id in base_names:
+                                self.error(
+                                    DUPLICATE_DEFINITION,
+                                    "class '" + node.name + "' already inherits '"
+                                    + base.id + "'",
+                                    base,
+                                )
+                            else:
+                                base_names.append(base.id)
+                        elif base.kind == "Name" and not self.resolve(names, base.id):
+                            self.error(
+                                UNDEFINED_NAME,
+                                "undefined base class '" + base.id + "'",
+                                base,
+                            )
+                        else:
+                            self.unsupported(
+                                base,
+                                "a class base must be a previously declared class name",
+                            )
+                    names.set_bases(node.name, base_names)
+                    for member in node.body:
+                        if member.kind == "AnnAssign" and member.target.kind == "Name":
+                            names.set_member(
+                                node.name,
+                                member.target.id,
+                                annotation_text(member.annotation),
+                            )
+                        elif member.kind == "FunctionDef":
+                            names.set_function(
+                                node.name + "." + member.name, member
+                            )
+                        elif member.kind == "Assign":
+                            for target in member.targets:
+                                self.check_missing_annotation(
+                                    target, names, "class field"
+                                )
+                continue
+            if kind == "Assign":
+                for target in node.targets:
+                    if duplicates:
+                        self.check_missing_annotation(target, names, "module variable")
+                    self.declare_target(target, names)
+            elif kind == "AnnAssign" or kind == "AugAssign":
+                self.declare_target(node.target, names)
+            elif kind == "For":
+                self.declare_target(node.target, names)
+                self.declare(node.body, names, duplicates)
+                self.declare(node.orelse, names, duplicates)
+            elif kind == "With":
+                for item in node.items:
+                    if item.target is not None:
+                        self.declare_target(item.target, names)
+                self.declare(node.body, names, duplicates)
+            elif kind == "Import":
+                for alias in node.names:
+                    if alias.asname is not None:
+                        names.add(alias.asname)
+                    else:
+                        names.add(alias.name.split(".")[0])
+            elif kind == "ImportFrom":
+                for alias in node.names:
+                    if alias.name != "*":
+                        if alias.asname is not None:
+                            names.add(alias.asname)
+                        else:
+                            names.add(alias.name)
+            elif kind == "Global" or kind == "Nonlocal":
+                for name in node.names:
+                    names.add(name)
+            elif kind == "If" or kind == "While":
+                self.declare(node.body, names, duplicates)
+                self.declare(node.orelse, names, duplicates)
+
+    def declare_name(
+        self, node: Any, names: Any, kind: str, duplicates: bool
+    ) -> None:
+        """Bind a definition name, reporting duplicate declarations."""
+        if duplicates:
+            if names.has(node.name):
+                label: str = "function" if kind == "FunctionDef" else "class"
+                self.error(
+                    DUPLICATE_DEFINITION,
+                    label + " '" + node.name + "' is already defined",
+                    node,
+                )
+        names.add(node.name)
+
+    def declare_target(self, target: Any, names: Any) -> None:
+        """Bind every name an assignment target introduces."""
+        kind: str = target.kind
+        if kind == "Name":
+            names.add(target.id)
+        elif kind == "Tuple" or kind == "List":
+            for element in target.elts:
+                self.declare_target(element, names)
+        elif kind == "Starred":
+            self.declare_target(target.value, names)
+
+    def check_missing_annotation(
+        self, target: Any, names: Any, description: str
+    ) -> None:
+        """Require annotations for module variables and class fields."""
+        if target.kind == "Name":
+            if not names.is_annotated(target.id):
+                self.error(
+                    MISSING_ANNOTATION,
+                    description + " '" + target.id
+                    + "' needs an explicit type annotation",
+                    target,
+                )
+        elif target.kind == "Tuple" or target.kind == "List":
+            for item in target.elts:
+                self.check_missing_annotation(item, names, description)
+        elif target.kind == "Starred":
+            self.check_missing_annotation(target.value, names, description)
+
+    # --------------------------------------------------------------- visiting
+
+    def visit(self, statements: list[Any], names: Any, returns: Any) -> None:
+        """Check every statement of a block."""
+        for node in statements:
+            self.statement(node, names, returns)
+
+    def statement(self, node: Any, names: Any, returns: Any) -> None:
+        """Check one statement."""
+        kind: str = node.kind
+        if kind == "FunctionDef":
+            self.function(node, names)
+        elif kind == "ClassDef":
+            self.klass(node, names)
+        elif kind == "Assign":
+            value_type: str = self.infer(node.value, names)
+            for target in node.targets:
+                self.target(target, names)
+                self.bind_type(target, value_type, names)
+        elif kind == "AnnAssign":
+            self.check_annotation(node.annotation, names)
+            expected: str = self.annotation_type(node.annotation, names)
+            if node.value is not None:
+                actual: str = self.infer(node.value, names)
+                if not self.accepts(expected, actual, names):
+                    self.error(
+                        ASSIGNMENT_MISMATCH,
+                        "declared " + expected + " but assigned " + actual,
+                        node.target,
+                    )
+            self.target(node.target, names)
+            if node.target.kind == "Name":
+                names.set_type(node.target.id, expected)
+                if names.class_name != "":
+                    names.set_member(names.class_name, node.target.id, expected)
+            else:
+                self.bind_type(node.target, expected, names)
+        elif kind == "AugAssign":
+            left_type: str = self.infer(node.target, names)
+            right_type: str = self.infer(node.value, names)
+            result_type: str = self.binary_type(
+                node.op, left_type, right_type, node
+            )
+            if left_type != "Any" and not self.accepts(left_type, result_type, names):
+                self.error(
+                    REDEFINITION_MISMATCH,
+                    "augmented assignment changes " + left_type + " to " + result_type,
+                    node,
+                )
+            self.target(node.target, names)
+        elif kind == "Expr":
+            self.infer(node.value, names)
+        elif kind == "Return":
+            actual: str = "None"
+            if node.value is not None:
+                actual = self.infer(node.value, names)
+            if returns is not None:
+                expected: str = self.annotation_type(returns, names)
+                if not self.accepts(expected, actual, names):
+                    self.error(
+                        RETURN_MISMATCH,
+                        "function returns " + expected + " but value has type " + actual,
+                        node,
+                    )
+        elif kind == "If":
+            self.condition(node.test, names)
+            body_names: Any = names.copy()
+            else_names: Any = names.copy()
+            self.visit(node.body, body_names, returns)
+            self.visit(node.orelse, else_names, returns)
+            self.merge_scopes(names, body_names, else_names)
+        elif kind == "While":
+            self.condition(node.test, names)
+            body_names = names.copy()
+            self.visit(node.body, body_names, returns)
+            self.visit(node.orelse, body_names, returns)
+            self.merge_scopes(names, names, body_names)
+        elif kind == "For":
+            iter_type: str = self.infer(node.iter, names)
+            item_type: str = self.element_type(iter_type, names)
+            body_names = names.copy()
+            self.target(node.target, body_names)
+            self.bind_type(node.target, item_type, body_names)
+            self.visit(node.body, body_names, returns)
+            self.visit(node.orelse, body_names, returns)
+            self.merge_scopes(names, names, body_names)
+        elif kind == "With":
+            self.with_block(node, names, returns)
+        elif kind == "Raise":
+            if node.exc is not None:
+                self.expression(node.exc, names)
+            if node.cause is not None:
+                self.expression(node.cause, names)
+        elif kind == "Assert":
+            self.condition(node.test, names)
+            if node.msg is not None:
+                self.infer(node.msg, names)
+        elif kind == "Import" or kind == "ImportFrom":
+            return
+        elif kind == "Global" or kind == "Nonlocal":
+            for name in node.names:
+                names.add(name)
+        elif kind == "Pass" or kind == "Break" or kind == "Continue":
+            return
+        else:
+            self.unsupported(node, kind)
+
+    def function(self, node: Any, names: Any) -> None:
+        """Check one ``def``: decorators, annotations and the body."""
+        is_static: bool = has_decorator(node, "staticmethod")
+        has_receiver: bool = not is_static
+        self.check_decorators(node)
+        for decorator in node.decorators:
+            self.expression(decorator, names)
+        for param in node.params:
+            if param.annotation is None:
+                implicit_receiver: bool = (
+                    names.class_name != ""
+                    and has_receiver
+                    and self.is_receiver(param)
+                )
+                if not implicit_receiver:
+                    message: str = (
+                        "parameter '" + param.name + "' needs an annotation"
+                    )
+                    self.error(MISSING_ANNOTATION, message, param)
+            else:
+                self.check_annotation(param.annotation, names)
+        if node.returns is None:
+            if node.name != "__init__":
+                message = "function '" + node.name + "' needs a return annotation"
+                self.error(MISSING_ANNOTATION, message, node)
+        else:
+            self.check_annotation(node.returns, names)
+        body_names: Any = names.copy()
+        for param in node.params:
+            body_names.add(param.name)
+            if (
+                body_names.class_name != ""
+                and has_receiver
+                and self.is_receiver(param)
+            ):
+                body_names.set_type(param.name, body_names.class_name)
+            elif param.annotation is not None:
+                body_names.set_type(
+                    param.name, self.annotation_type(param.annotation, body_names)
+                )
+        self.declare(node.body, body_names, False)
+        self.visit(node.body, body_names, node.returns)
+        expected: str = self.annotation_type(node.returns, body_names)
+        if (
+            node.returns is not None
+            and expected != "Any"
+            and expected != "None"
+            and not self.terminates(node.body)
+        ):
+            self.error(
+                MISSING_RETURN,
+                "function '" + node.name + "' can finish without returning a "
+                + expected + " value",
+                node,
+            )
+
+    def terminates(self, statements: list[Any]) -> bool:
+        """Return whether the final statement closes every path in a block."""
+        if len(statements) == 0:
+            return False
+        last: Any = statements[len(statements) - 1]
+        if last.kind == "Return" or last.kind == "Raise":
+            return True
+        if last.kind == "If" and len(last.orelse) > 0:
+            return self.terminates(last.body) and self.terminates(last.orelse)
+        if (
+            last.kind == "While"
+            and last.test.kind == "Constant"
+            and last.test.value is True
+        ):
+            return not self.contains_break(last.body)
+        return False
+
+    def contains_break(self, statements: list[Any]) -> bool:
+        """Find a break that exits the loop being considered."""
+        for node in statements:
+            if node.kind == "Break":
+                return True
+            if node.kind == "If":
+                if self.contains_break(node.body) or self.contains_break(node.orelse):
+                    return True
+            elif node.kind == "With":
+                if self.contains_break(node.body):
+                    return True
+        return False
+
+    def merge_scopes(self, target: Any, left: Any, right: Any) -> None:
+        """Merge types assigned along two control-flow paths."""
+        for name in left.types:
+            if name in right.types:
+                target.types[name] = self.merge_types(
+                    left.types[name], right.types[name], target
+                )
+            else:
+                target.types[name] = left.types[name]
+        for name in right.types:
+            if name not in left.types:
+                target.types[name] = right.types[name]
+
+    def klass(self, node: Any, names: Any) -> None:
+        """Check one ``class`` body in a scope of its own."""
+        for decorator in node.decorators:
+            self.expression(decorator, names)
+        for base in node.bases:
+            self.expression(base, names)
+        body_names: Any = names.copy()
+        body_names.class_name = node.name
+        self.declare(node.body, body_names, False)
+        for statement in node.body:
+            if statement.kind == "AnnAssign" and statement.target.kind == "Name":
+                body_names.set_member(
+                    node.name,
+                    statement.target.id,
+                    self.annotation_type(statement.annotation, body_names),
+                )
+            elif statement.kind == "FunctionDef":
+                signature: str = body_names.function_of(statement.name)
+                if signature != "":
+                    body_names.functions[node.name + "." + statement.name] = signature
+        self.visit(node.body, body_names, None)
+
+    def with_block(self, node: Any, names: Any, returns: Any) -> None:
+        """Check a ``with`` block; only ``verification_scope`` is verifiable."""
+        for item in node.items:
+            context: Any = item.context
+            builder: Any = None
+            if context.kind == "Call":
+                builder = self.decorator_name(context.func)
+            if builder != "verification_scope" and builder != "VerificationScope":
+                self.unsupported(node, "`with` statement (only verification_scope)")
+                return
+            self.expression(context, names)
+            if item.target is not None:
+                self.target(item.target, names)
+        self.visit(node.body, names, returns)
+
+    def target(self, node: Any, names: Any) -> None:
+        """Check an assignment target: names must resolve, the rest recurse."""
+        kind: str = node.kind
+        if kind == "Name":
+            if not self.resolve(names, node.id):
+                message: str = "name '" + node.id + "' is not defined"
+                self.error(UNDEFINED_NAME, message, node)
+        elif kind == "Tuple" or kind == "List":
+            for element in node.elts:
+                self.target(element, names)
+        elif kind == "Starred":
+            self.target(node.value, names)
+        elif kind == "Attribute":
+            return
+        elif kind == "Subscript":
+            return
+        else:
+            self.unsupported(node, "assignment target " + kind)
+
+    def is_receiver(self, param: Any) -> bool:
+        """True for the implicit ``self``/``cls`` parameter of a method."""
+        return param.name == "self" or param.name == "cls"
+
+    def check_decorators(self, node: Any) -> None:
+        """Check the contract of ``@tactic`` and ``@invariant``."""
+        for decorator in node.decorators:
+            name: Any = self.decorator_name(decorator)
+            if name not in NATIVE_DECORATORS:
+                continue
+            if len(node.params) != 1:
+                message: str = (
+                    "@"
+                    + name
+                    + " expects exactly one state parameter, got "
+                    + str(len(node.params))
+                )
+                self.error(BAD_DECORATOR, message, decorator)
+
+    def decorator_name(self, node: Any) -> Any:
+        """Return the bare name of a decorator reference."""
+        target: Any = node
+        if target.kind == "Call":
+            target = target.func
+        if target.kind == "Name":
+            return target.id
+        if target.kind == "Attribute":
+            return target.attr
+        return None
+
+    def resolve(self, names: Any, name: str) -> bool:
+        """True when ``name`` is bound, ambient, or a verifiable builtin."""
+        if names.has(name):
+            return True
+        if name in TYPE_NAMES:
+            return True
+        if name in BUILTINS:
+            return True
+        return name in PRIMITIVES
+
+    def check_annotation(self, node: Any, names: Any) -> None:
+        """Check that ``node`` is a type expression the checker understands."""
+        if node is None:
+            return
+        kind: str = node.kind
+        if kind == "Name":
+            if not self.resolve(names, node.id):
+                message: str = "unsupported annotation '" + node.id + "'"
+                self.error(UNSUPPORTED_ANNOTATION, message, node)
+        elif kind == "Constant":
+            return
+        elif kind == "Subscript":
+            self.check_annotation(node.value, names)
+            index: Any = node.index
+            if index.kind == "Tuple":
+                for element in index.elts:
+                    self.check_annotation(element, names)
+            else:
+                self.check_annotation(index, names)
+        elif kind == "Tuple":
+            for element in node.elts:
+                self.check_annotation(element, names)
+        elif kind == "BinOp" and node.op == "|":
+            self.check_annotation(node.left, names)
+            self.check_annotation(node.right, names)
+        elif kind == "Attribute":
+            self.check_annotation(node.value, names)
+        else:
+            self.error(
+                UNSUPPORTED_ANNOTATION, "unsupported annotation expression", node
+            )
+
+    def expression(self, node: Any, names: Any) -> None:
+        """Check one expression."""
+        self.infer(node, names)
+
+    def annotation_type(self, node: Any, names: Any = None) -> str:
+        """Render the subset of type annotations understood by the checker."""
+        if node is None:
+            return "Any"
+        kind: str = node.kind
+        if kind == "Name":
+            if names is not None and not self.resolve(names, node.id):
+                return "Any"
+            return node.id
+        if kind == "Constant":
+            if node.value is None:
+                return "None"
+            return "Any"
+        if kind == "Subscript":
+            base: str = self.annotation_type(node.value, names)
+            if node.index.kind == "Tuple":
+                parts: list[str] = []
+                for item in node.index.elts:
+                    parts.append(self.annotation_type(item, names))
+                if len(parts) == 2 and node.index.elts[1].kind == "Constant":
+                    if node.index.elts[1].value == Ellipsis:
+                        return base + "[" + parts[0] + ", ...]"
+                return base + "[" + ", ".join(parts) + "]"
+            return base + "[" + self.annotation_type(node.index, names) + "]"
+        if kind == "Tuple":
+            parts: list[str] = []
+            for item in node.elts:
+                parts.append(self.annotation_type(item, names))
+            return "tuple[" + ", ".join(parts) + "]"
+        if kind == "BinOp" and node.op == "|":
+            left: str = self.annotation_type(node.left, names)
+            right: str = self.annotation_type(node.right, names)
+            if left == right:
+                return left
+            return left + " | " + right
+        if kind == "Attribute":
+            return self.annotation_type(node.value, names) + "." + node.attr
+        return "Any"
+
+    def union_members(self, type_name: str) -> list[str]:
+        """Split only the top-level members of a union type."""
+        members: list[str] = []
+        start: int = 0
+        depth: int = 0
+        index: int = 0
+        while index < len(type_name):
+            character: str = type_name[index:index + 1]
+            if character == "[":
+                depth = depth + 1
+            elif character == "]":
+                depth = depth - 1
+            elif (
+                character == "|"
+                and depth == 0
+                and index > 0
+                and index + 1 < len(type_name)
+                and type_name[index - 1:index] == " "
+                and type_name[index + 1:index + 2] == " "
+            ):
+                members.append(type_name[start:index - 1].strip())
+                start = index + 2
+                index = index + 1
+            index = index + 1
+        if len(members) == 0:
+            members.append(type_name)
+        else:
+            members.append(type_name[start:len(type_name)].strip())
+        return members
+
+    def accepts(self, expected: str, actual: str, names: Any = None) -> bool:
+        """Whether a value of ``actual`` is accepted by ``expected``."""
+        if expected == "Any" or actual == "Any" or expected == actual:
+            return True
+        expected_members: list[str] = self.union_members(expected)
+        actual_members: list[str] = self.union_members(actual)
+        if len(expected_members) > 1:
+            for actual_member in actual_members:
+                found: bool = False
+                for expected_member in expected_members:
+                    if self.accepts(expected_member, actual_member, names):
+                        found = True
+                        break
+                if not found:
+                    return False
+            return True
+        if len(actual_members) > 1:
+            for actual_member in actual_members:
+                if not self.accepts(expected, actual_member, names):
+                    return False
+            return True
+        if names is not None and names.is_class(expected) and names.is_class(actual):
+            if names.is_subclass(actual, expected):
+                return True
+        if expected == "list" and actual.startswith("list["):
+            return True
+        if expected == "tuple" and actual.startswith("tuple["):
+            return True
+        if expected == "set" and actual.startswith("set["):
+            return True
+        if expected == "dict" and actual.startswith("dict["):
+            return True
+        if expected == "float" and actual == "int":
+            return True
+        expected_open: int = expected.find("[")
+        actual_open: int = actual.find("[")
+        if expected_open > 0 and actual_open > 0:
+            if expected[0:expected_open] == actual[0:actual_open]:
+                expected_args: list[str] = self.type_arguments(expected)
+                actual_args: list[str] = self.type_arguments(actual)
+                if expected[0:expected_open] == "tuple" and len(expected_args) == 2:
+                    if expected_args[1] == "...":
+                        for item in actual_args:
+                            if item != "..." and not self.accepts(expected_args[0], item, names):
+                                return False
+                        return True
+                if len(expected_args) == len(actual_args):
+                    index: int = 0
+                    while index < len(expected_args):
+                        if not self.accepts(expected_args[index], actual_args[index], names):
+                            return False
+                        index = index + 1
+                    return True
+        return False
+
+    def merge_types(self, left: str, right: str, names: Any) -> str:
+        """Return the narrowest known type that can represent both values."""
+        if self.accepts(left, right, names):
+            return left
+        if self.accepts(right, left, names):
+            return right
+        if left == "Any" or right == "Any":
+            return "Any"
+        if left.find(" | ") >= 0:
+            members: list[str] = self.union_members(left)
+            if not self.accepts(left, right, names):
+                members.append(right)
+            return " | ".join(members)
+        return left + " | " + right
+
+    def type_arguments(self, type_name: str) -> list[str]:
+        """Split the top-level generic arguments of a type string."""
+        opening: int = type_name.find("[")
+        if opening < 0:
+            return []
+        content: str = type_name[opening + 1:len(type_name) - 1]
+        result: list[str] = []
+        start: int = 0
+        depth: int = 0
+        index: int = 0
+        while index < len(content):
+            character: str = content[index:index + 1]
+            if character == "[":
+                depth = depth + 1
+            elif character == "]":
+                depth = depth - 1
+            elif character == "," and depth == 0:
+                result.append(content[start:index].strip())
+                start = index + 1
+            index = index + 1
+        result.append(content[start:len(content)].strip())
+        return result
+
+    def bind_type(self, target: Any, value_type: str, names: Any) -> None:
+        """Record an inferred assignment type and reject incompatible rebinding."""
+        if target.kind == "Name":
+            current: str = names.type_of(target.id)
+            if current != "Any" and value_type != "Any":
+                if not self.accepts(current, value_type, names):
+                    self.error(
+                        REDEFINITION_MISMATCH,
+                        "'" + target.id + "' is " + current + " but assigned " + value_type,
+                        target,
+                    )
+            elif value_type != "Any":
+                names.set_type(target.id, value_type)
+        elif target.kind == "Tuple" or target.kind == "List":
+            item_type: str = self.element_type(value_type)
+            for item in target.elts:
+                self.bind_type(item, item_type, names)
+        elif target.kind == "Starred":
+            self.bind_type(target.value, self.element_type(value_type), names)
+        elif target.kind == "Attribute":
+            owner_type: str = self.infer(target.value, names)
+            expected: str = names.member_type(owner_type, target.attr)
+            if expected == "" and names.method_of(owner_type, target.attr) == "":
+                if names.is_class(owner_type):
+                    self.error(
+                        UNKNOWN_ATTRIBUTE,
+                        owner_type + " has no attribute '" + target.attr + "'",
+                        target,
+                    )
+            elif expected != "" and not self.accepts(expected, value_type, names):
+                self.error(
+                    ASSIGNMENT_MISMATCH,
+                    "declared " + expected + " but assigned " + value_type,
+                    target,
+                )
+        elif target.kind == "Subscript":
+            expected: str = self.subscript_type(
+                self.infer(target.value, names), target, names, True
+            )
+            if expected != "Any" and not self.accepts(expected, value_type, names):
+                self.error(
+                    ASSIGNMENT_MISMATCH,
+                    "item expects " + expected + " but assigned " + value_type,
+                    target,
+                )
+
+    def element_type(self, type_name: str, names: Any = None) -> str:
+        """Return a known element type for a sequence or ``Any``."""
+        if type_name.startswith("list["):
+            return type_name[5:len(type_name) - 1]
+        if type_name.startswith("tuple["):
+            arguments: list[str] = self.type_arguments(type_name)
+            if len(arguments) == 2 and arguments[1] == "...":
+                return arguments[0]
+            if len(arguments) > 0:
+                item: str = arguments[0]
+                index: int = 1
+                while index < len(arguments):
+                    item = self.merge_types(item, arguments[index], names)
+                    index = index + 1
+                return item
+            return "Any"
+        if type_name.startswith("set["):
+            return type_name[4:len(type_name) - 1]
+        if type_name == "str":
+            return "str"
+        return "Any"
+
+    def subscript_type(
+        self, container_type: str, node: Any, names: Any, writing: bool
+    ) -> str:
+        """Check an index or slice and return its value or assignment type."""
+        if node.index.kind == "Slice":
+            self.infer(node.index, names)
+            if writing:
+                return "Any"
+            if (
+                container_type.startswith("list[")
+                or container_type.startswith("tuple[")
+                or container_type == "str"
+            ):
+                return container_type
+            if container_type == "Any":
+                return "Any"
+            self.error(
+                ITEM_MISMATCH,
+                container_type + " cannot be sliced",
+                node,
+            )
+            return "Any"
+        index_type: str = self.infer(node.index, names)
+        if container_type == "Any":
+            return "Any"
+        if container_type == "dict" or container_type.startswith("dict["):
+            arguments: list[str] = self.type_arguments(container_type)
+            key_type: str = "Any"
+            value_type: str = "Any"
+            if len(arguments) == 2:
+                key_type = arguments[0]
+                value_type = arguments[1]
+                if index_type != "Any" and not self.accepts(
+                    key_type, index_type, names
+                ):
+                    self.error(
+                        ITEM_MISMATCH,
+                        "dict key must be " + key_type + ", got " + index_type,
+                        node,
+                    )
+            return value_type
+        if (
+            container_type == "list"
+            or container_type == "tuple"
+            or container_type.startswith("list[")
+            or container_type.startswith("tuple[")
+        ):
+            if index_type != "Any" and not self.accepts("int", index_type, names):
+                self.error(
+                    ITEM_MISMATCH,
+                    container_type.split("[")[0] + " index must be int, got "
+                    + index_type,
+                    node,
+                )
+            if container_type == "list" or container_type == "tuple":
+                return "Any"
+            if writing and container_type.startswith("tuple["):
+                self.error(
+                    ITEM_MISMATCH,
+                    "tuple does not support item assignment",
+                    node,
+                )
+                return "Any"
+            return self.element_type(container_type, names)
+        if container_type == "str":
+            if writing:
+                self.error(ITEM_MISMATCH, "str does not support item assignment", node)
+                return "Any"
+            if index_type != "Any" and not self.accepts("int", index_type, names):
+                self.error(
+                    ITEM_MISMATCH,
+                    "str index must be int, got " + index_type,
+                    node,
+                )
+            return "str"
+        if container_type.startswith("set["):
+            self.error(ITEM_MISMATCH, "set values cannot be indexed", node)
+            return "Any"
+        if names.is_class(container_type):
+            return "Any"
+        self.error(
+            ITEM_MISMATCH,
+            container_type + " is not subscriptable",
+            node,
+        )
+        return "Any"
+
+    def condition(self, node: Any, names: Any) -> None:
+        """Check that a condition has boolean or supported ADT type."""
+        actual: str = self.infer(node, names)
+        if actual == "Any" or actual == "bool":
+            return
+        if actual.startswith("Option[") or actual.startswith("Result["):
+            return
+        self.error(
+            CONDITION_NOT_BOOL,
+            "condition must be bool, got " + actual,
+            node,
+        )
+
+    def binary_type(
+        self, operator: str, left: str, right: str, node: Any
+    ) -> str:
+        """Infer a binary operation or report incompatible operand types."""
+        if left == "Any" or right == "Any":
+            return "Any"
+        if operator == "+" and left == "str" and right == "str":
+            return "str"
+        numeric: bool = left == "int" or left == "float"
+        numeric = numeric and (right == "int" or right == "float")
+        if numeric and (
+            operator == "+"
+            or operator == "-"
+            or operator == "*"
+            or operator == "/"
+            or operator == "//"
+            or operator == "%"
+            or operator == "**"
+        ):
+            if operator == "/" or left == "float" or right == "float":
+                return "float"
+            return "int"
+        self.error(
+            OPERATOR_MISMATCH,
+            "operator " + operator + " does not accept " + left + " and " + right,
+            node,
+        )
+        return "Any"
+
+    def infer(self, node: Any, names: Any) -> str:
+        """Infer a Verity type while checking expression children."""
+        kind: str = node.kind
+        if kind == "Constant":
+            if isinstance(node.value, bool):
+                return "bool"
+            if isinstance(node.value, int):
+                return "int"
+            if isinstance(node.value, float):
+                return "float"
+            if isinstance(node.value, str):
+                return "str"
+            if node.value is None:
+                return "None"
+            return "Any"
+        if kind == "Name":
+            if not self.resolve(names, node.id):
+                self.error(UNDEFINED_NAME, "name '" + node.id + "' is not defined", node)
+            if node.id == "Nothing":
+                return "Option[Any]"
+            return names.type_of(node.id)
+        if kind == "BinOp":
+            left: str = self.infer(node.left, names)
+            right: str = self.infer(node.right, names)
+            return self.binary_type(node.op, left, right, node)
+        if kind == "UnaryOp":
+            operand: str = self.infer(node.operand, names)
+            if node.op == "not":
+                return "bool"
+            if operand == "Any":
+                return "Any"
+            if (node.op == "-" or node.op == "+") and (operand == "int" or operand == "float"):
+                return operand
+            if node.op == "~" and operand == "int":
+                return "int"
+            self.error(
+                OPERATOR_MISMATCH,
+                "unary operator " + node.op + " does not accept " + operand,
+                node,
+            )
+            return "Any"
+        if kind == "BoolOp":
+            for value in node.values:
+                self.condition(value, names)
+            return "bool"
+        if kind == "Compare":
+            self.infer(node.left, names)
+            for value in node.comparators:
+                self.infer(value, names)
+            return "bool"
+        if kind == "IfExp":
+            self.condition(node.test, names)
+            left_type: str = self.infer(node.body, names)
+            right_type: str = self.infer(node.orelse, names)
+            return self.merge_types(left_type, right_type, names)
+        if kind == "List" or kind == "Tuple" or kind == "Set":
+            members: list[str] = []
+            for item in node.elts:
+                members.append(self.infer(item, names))
+            member_type: str = "Any"
+            if len(members) > 0:
+                member_type = members[0]
+                for item_type in members:
+                    member_type = self.merge_types(member_type, item_type, names)
+            if kind == "Tuple":
+                return "tuple[" + member_type + ", ...]"
+            if kind == "Set":
+                return "set[" + member_type + "]"
+            return "list[" + member_type + "]"
+        if kind == "Dict":
+            key_type: str = ""
+            value_type: str = ""
+            index: int = 0
+            while index < len(node.keys):
+                key: Any = node.keys[index]
+                if key is not None:
+                    key_actual: str = self.infer(key, names)
+                    if key_type == "":
+                        key_type = key_actual
+                    else:
+                        key_type = self.merge_types(key_type, key_actual, names)
+                value_actual: str = self.infer(node.values[index], names)
+                if value_type == "":
+                    value_type = value_actual
+                else:
+                    value_type = self.merge_types(value_type, value_actual, names)
+                index = index + 1
+            if key_type == "":
+                key_type = "Any"
+            if value_type == "":
+                value_type = "Any"
+            return "dict[" + key_type + ", " + value_type + "]"
+        if kind == "Call":
+            return self.infer_call(node, names)
+        if kind == "Attribute":
+            owner_type = self.infer(node.value, names)
+            if owner_type.startswith("Option[") or owner_type == "Option":
+                return self.adt_attribute(owner_type, node.attr, node)
+            if owner_type.startswith("Result[") or owner_type == "Result":
+                return self.adt_attribute(owner_type, node.attr, node)
+            if names.is_class(owner_type):
+                if names.member_type(owner_type, node.attr) != "":
+                    return names.member_type(owner_type, node.attr)
+                if names.method_of(owner_type, node.attr) != "":
+                    return "Any"
+                self.error(
+                    UNKNOWN_ATTRIBUTE,
+                    owner_type + " has no attribute '" + node.attr + "'",
+                    node,
+                )
+            return "Any"
+        if kind == "Subscript":
+            base_type: str = self.infer(node.value, names)
+            return self.subscript_type(base_type, node, names, False)
+        if kind == "Slice":
+            if node.lower is not None:
+                self.infer(node.lower, names)
+            if node.upper is not None:
+                self.infer(node.upper, names)
+            if node.step is not None:
+                self.infer(node.step, names)
+            return "Any"
+        if kind == "Lambda":
+            self.unsupported(node, "lambda")
+            return "Any"
+        if kind == "Starred":
+            return self.infer(node.value, names)
+        self.unsupported(node, kind)
+        return "Any"
+
+    def check_signature(
+        self,
+        name: str,
+        signature_text: str,
+        node: Any,
+        argument_types: list[str],
+        keyword_types: list[str],
+        names: Any,
+        skip_receiver: bool,
+    ) -> str:
+        """Check arguments against a serialized function signature."""
+        signature: list[str] = signature_text.split(";")
+        param_count: int = int(signature[0])
+        first_param: int = 0
+        if (
+            signature[param_count + 4] == "1"
+            and signature[param_count + 5] == "1"
+        ):
+            first_param = 1
+        elif (
+            skip_receiver
+            and signature[param_count + 3] != "1"
+            and signature[param_count + 5] == "1"
+        ):
+            first_param = 1
+        minimum: int = 0
+        maximum: int = 0
+        param_index: int = first_param
+        while param_index < param_count:
+            fields: list[str] = signature[param_index + 1].split(":")
+            if fields[3] != "var_positional" and fields[3] != "var_keyword":
+                if fields[3] != "keyword_only":
+                    maximum = maximum + 1
+                    if fields[2] == "1":
+                        minimum = minimum + 1
+            param_index = param_index + 1
+        if len(node.args) < minimum or len(node.args) > maximum:
+            self.error(
+                ARITY_MISMATCH,
+                name + " expects " + str(minimum) + ".." + str(maximum)
+                + " positional arguments, got " + str(len(node.args)),
+                node,
+            )
+        position_index: int = 0
+        param_index = first_param
+        while param_index < param_count and position_index < len(node.args):
+            fields = signature[param_index + 1].split(":")
+            if fields[3] != "keyword_only" and fields[3] != "var_keyword":
+                expected: str = fields[1]
+                actual: str = argument_types[position_index]
+                if not self.accepts(expected, actual, names):
+                    self.error(
+                        ARGUMENT_MISMATCH,
+                        name + " expects " + expected + " for '" + fields[0]
+                        + "', got " + actual,
+                        node.args[position_index],
+                    )
+                position_index = position_index + 1
+            param_index = param_index + 1
+        keyword_index: int = 0
+        while keyword_index < len(node.keywords):
+            keyword: Any = node.keywords[keyword_index]
+            if keyword.arg is not None:
+                param_index = first_param
+                found: bool = False
+                while param_index < param_count:
+                    fields = signature[param_index + 1].split(":")
+                    if fields[0] == keyword.arg:
+                        found = True
+                        expected = fields[1]
+                        actual = keyword_types[keyword_index]
+                        if not self.accepts(expected, actual, names):
+                            self.error(
+                                ARGUMENT_MISMATCH,
+                                name + " expects " + expected + " for '"
+                                + fields[0] + "', got " + actual,
+                                keyword.value,
+                            )
+                        break
+                    param_index = param_index + 1
+                if not found:
+                    self.error(
+                        ARITY_MISMATCH,
+                        name + " has no parameter '" + keyword.arg + "'",
+                        keyword,
+                    )
+            keyword_index = keyword_index + 1
+        if signature[param_count + 2] == "1":
+            return STATE
+        return signature[param_count + 1]
+
+    def adt_attribute(self, owner_type: str, name: str, node: Any) -> str:
+        """Infer the documented Option and Result properties."""
+        arguments: list[str] = self.type_arguments(owner_type)
+        if owner_type.startswith("Option"):
+            payload: str = "Any"
+            if len(arguments) > 0:
+                payload = arguments[0]
+            if name == "value":
+                return payload
+            if name == "present" or name == "is_some" or name == "is_none":
+                return "bool"
+        elif owner_type.startswith("Result"):
+            ok_type: str = "Any"
+            error_type: str = "Any"
+            if len(arguments) > 0:
+                ok_type = arguments[0]
+            if len(arguments) > 1:
+                error_type = arguments[1]
+            if name == "value":
+                return ok_type
+            if name == "error":
+                return error_type
+            if name == "ok" or name == "is_ok" or name == "is_err":
+                return "bool"
+        self.error(
+            UNKNOWN_ATTRIBUTE,
+            owner_type + " has no attribute '" + name + "'",
+            node,
+        )
+        return "Any"
+
+    def adt_method_call(
+        self,
+        owner_type: str,
+        name: str,
+        node: Any,
+        argument_types: list[str],
+        keyword_types: list[str],
+        names: Any,
+    ) -> str:
+        """Check the method surface of Option and Result values."""
+        arguments: list[str] = self.type_arguments(owner_type)
+        value_type: str = "Any"
+        error_type: str = "Any"
+        if len(arguments) > 0:
+            value_type = arguments[0]
+        if len(arguments) > 1:
+            error_type = arguments[1]
+        minimum: int = 0
+        maximum: int = 0
+        if name == "unwrap":
+            pass
+        elif name == "unwrap_or" or name == "map":
+            minimum = 1
+            maximum = 1
+        elif owner_type.startswith("Result") and name == "unwrap_error":
+            pass
+        elif owner_type.startswith("Result") and name == "map_error":
+            minimum = 1
+            maximum = 1
+        else:
+            self.error(
+                UNKNOWN_ATTRIBUTE,
+                owner_type + " has no method '" + name + "'",
+                node.func,
+            )
+            return "Any"
+        if len(node.args) < minimum or len(node.args) > maximum:
+            self.error(
+                ARITY_MISMATCH,
+                owner_type + "." + name + " expects " + str(minimum) + ".."
+                + str(maximum) + " positional arguments, got "
+                + str(len(node.args)),
+                node,
+            )
+        if len(node.keywords) > 0:
+            self.error(
+                ARITY_MISMATCH,
+                owner_type + "." + name + " does not accept keyword arguments",
+                node,
+            )
+        if name == "unwrap":
+            if owner_type.startswith("Result"):
+                return value_type
+            return value_type
+        if name == "unwrap_error":
+            return error_type
+        if name == "unwrap_or":
+            if len(argument_types) == 0:
+                return value_type
+            fallback: str = argument_types[0]
+            if self.accepts(value_type, fallback, names):
+                return value_type
+            if self.accepts(fallback, value_type, names):
+                return fallback
+            return value_type + " | " + fallback
+        if name == "map":
+            if owner_type.startswith("Result"):
+                return "Result[Any, " + error_type + "]"
+            return "Option[Any]"
+        if name == "map_error":
+            return "Result[" + value_type + ", Any]"
+        return "Any"
+
+    def check_positional_arity(
+        self, label: str, node: Any, minimum: int, maximum: int
+    ) -> None:
+        """Report a positional argument count outside a method's range."""
+        count: int = len(node.args)
+        if count < minimum:
+            self.error(
+                ARITY_MISMATCH,
+                label + "() expects at least " + str(minimum)
+                + " argument(s), got " + str(count),
+                node,
+            )
+        elif count > maximum:
+            self.error(
+                ARITY_MISMATCH,
+                label + "() expects at most " + str(maximum)
+                + " argument(s), got " + str(count),
+                node,
+            )
+
+    def check_method_argument(
+        self,
+        label: str,
+        node: Any,
+        argument_types: list[str],
+        index: int,
+        expected: str,
+        names: Any,
+    ) -> None:
+        """Check one positional method argument against its expected type."""
+        if index < len(argument_types):
+            actual: str = argument_types[index]
+            if not self.accepts(expected, actual, names):
+                self.error(
+                    ARGUMENT_MISMATCH,
+                    label + "() expects " + expected + ", got " + actual,
+                    node.args[index],
+                )
+
+    def primitive_type(self, code: str) -> str:
+        """Expand one compact native-primitive type code."""
+        if code == "i":
+            return "int"
+        if code == "s":
+            return "str"
+        if code == "b":
+            return "bool"
+        return "None"
+
+    def primitive_call(
+        self,
+        name: str,
+        node: Any,
+        argument_types: list[str],
+        names: Any,
+    ) -> str:
+        """Check a native primitive against the shared compact signature table."""
+        for entry in NATIVE_SIGNATURES.split(";"):
+            separator: int = entry.find("=")
+            if separator >= 0 and entry[0:separator] == name:
+                parts: list[str] = entry[separator + 1:len(entry)].split(">")
+                parameter_codes: str = parts[0]
+                result_code: str = parts[1]
+                if len(node.args) != len(parameter_codes):
+                    self.error(
+                        ARITY_MISMATCH,
+                        name + "() expects " + str(len(parameter_codes))
+                        + " argument(s), got " + str(len(node.args)),
+                        node,
+                    )
+                index: int = 0
+                while index < len(parameter_codes) and index < len(argument_types):
+                    expected: str = self.primitive_type(
+                        parameter_codes[index:index + 1]
+                    )
+                    actual: str = argument_types[index]
+                    if not self.accepts(expected, actual, names):
+                        self.error(
+                            ARGUMENT_MISMATCH,
+                            name + "() argument " + str(index + 1)
+                            + " expects " + expected + ", got " + actual,
+                            node.args[index],
+                        )
+                    index = index + 1
+                return self.primitive_type(result_code)
+        return "Any"
+
+    def is_convertible(self, name: str, type_name: str) -> bool:
+        """Check scalar conversions supported by the seed checker."""
+        if type_name == "Any" or name == "str" or name == "bool":
+            return True
+        if type_name.find(" | ") >= 0:
+            for member in type_name.split(" | "):
+                if not self.is_convertible(name, member):
+                    return False
+            return True
+        return type_name == "int" or type_name == "float" or type_name == "str" or type_name == "bool"
+
+    def builtin_call(
+        self,
+        name: str,
+        node: Any,
+        argument_types: list[str],
+        names: Any,
+    ) -> str:
+        """Check the standard and host-service builtins with stable signatures."""
+        label: str = name
+        if name == "print":
+            return "None"
+        if name == "print_error":
+            self.check_positional_arity(label, node, 1, 1)
+            return "None"
+        if name == "len":
+            self.check_positional_arity(label, node, 1, 1)
+            if len(argument_types) > 0:
+                actual: str = argument_types[0]
+                base_name: str = actual.split("[")[0]
+                if actual != "Any" and base_name != "str" and base_name != "list" and base_name != "dict" and base_name != "set" and base_name != "tuple":
+                    self.error(
+                        ARGUMENT_MISMATCH,
+                        "len() expects a sized value, got " + actual,
+                        node.args[0],
+                    )
+            return "int"
+        if name == "int":
+            self.check_positional_arity(label, node, 0, 2)
+            if len(argument_types) == 2:
+                self.check_method_argument(label, node, argument_types, 0, "str", names)
+                self.check_method_argument(label, node, argument_types, 1, "int", names)
+            elif len(argument_types) > 0 and not self.is_convertible("int", argument_types[0]):
+                self.error(
+                    ARGUMENT_MISMATCH,
+                    "int() cannot convert " + argument_types[0],
+                    node.args[0],
+                )
+            return "int"
+        if name == "float" or name == "str" or name == "bool":
+            self.check_positional_arity(label, node, 0, 1)
+            if len(argument_types) > 0 and not self.is_convertible(name, argument_types[0]):
+                self.error(
+                    ARGUMENT_MISMATCH,
+                    name + "() cannot convert " + argument_types[0],
+                    node.args[0],
+                )
+            return name
+        if name == "abs":
+            self.check_positional_arity(label, node, 1, 1)
+            if len(argument_types) > 0:
+                actual = argument_types[0]
+                if actual != "Any" and actual != "int" and actual != "float":
+                    self.error(
+                        ARGUMENT_MISMATCH,
+                        "abs() expects a number, got " + actual,
+                        node.args[0],
+                    )
+                return actual
+            return "Any"
+        if name == "range":
+            self.check_positional_arity(label, node, 1, 3)
+            index: int = 0
+            while index < len(argument_types):
+                self.check_method_argument(label, node, argument_types, index, "int", names)
+                index = index + 1
+            return "list[int]"
+        if name == "sorted" or name == "reversed":
+            self.check_positional_arity(label, node, 1, 1)
+            if len(argument_types) == 0:
+                return "Any"
+            actual = argument_types[0]
+            base_name = actual.split("[")[0]
+            if actual == "Any":
+                return "Any"
+            if base_name == "list" or base_name == "tuple" or base_name == "set":
+                return "list[" + self.element_type(actual, names) + "]"
+            self.error(
+                ARGUMENT_MISMATCH,
+                name + "() expects a sequence, got " + actual,
+                node.args[0],
+            )
+            return "Any"
+        if name == "sum":
+            self.check_positional_arity(label, node, 1, 2)
+            if len(argument_types) > 0:
+                actual = argument_types[0]
+                base_name = actual.split("[")[0]
+                element = self.element_type(actual, names)
+                if actual != "Any" and (base_name != "list" and base_name != "tuple" or element != "int" and element != "Any"):
+                    self.error(
+                        ARGUMENT_MISMATCH,
+                        "sum() expects a sequence of int, got " + actual,
+                        node.args[0],
+                    )
+            return "int"
+        if name == "min" or name == "max":
+            self.check_positional_arity(label, node, 1, 1000)
+            if len(argument_types) == 1:
+                actual = argument_types[0]
+                base_name = actual.split("[")[0]
+                if base_name == "list" or base_name == "tuple":
+                    return self.element_type(actual, names)
+            if len(argument_types) > 1:
+                result: str = argument_types[0]
+                index = 1
+                while index < len(argument_types):
+                    result = self.merge_types(result, argument_types[index], names)
+                    index = index + 1
+                return result
+            return "Any"
+        if name == "list" or name == "tuple" or name == "set" or name == "dict":
+            self.check_positional_arity(label, node, 0, 1)
+            if len(argument_types) > 0:
+                actual = argument_types[0]
+                if actual == "Any":
+                    return name
+                actual_base = actual.split("[")[0]
+                if actual_base == name:
+                    return actual
+                if name == "list" and actual_base in ("tuple", "set", "str"):
+                    return "list[" + self.element_type(actual, names) + "]"
+                if name == "set" and actual_base in ("list", "tuple"):
+                    return "set[" + self.element_type(actual, names) + "]"
+            return name
+        if name == "enumerate":
+            self.check_positional_arity(label, node, 1, 2)
+            element: str = "Any"
+            if len(argument_types) > 0:
+                base_name = argument_types[0].split("[")[0]
+                if base_name == "list" or base_name == "tuple":
+                    element = self.element_type(argument_types[0], names)
+            return "list[tuple[int, " + element + "]]"
+        if name == "isinstance":
+            self.check_positional_arity(label, node, 2, 2)
+            return "bool"
+        if name == "all" or name == "any":
+            self.check_positional_arity(label, node, 1, 1)
+            return "bool"
+        if name == "ord" or name == "round":
+            self.check_positional_arity(label, node, 1, 2)
+            return "int"
+        if name == "chr" or name == "repr":
+            self.check_positional_arity(label, node, 1, 1)
+            return "str"
+        if name == "argc":
+            self.check_positional_arity(label, node, 0, 0)
+            return "int"
+        if name == "argument":
+            self.check_positional_arity(label, node, 1, 1)
+            self.check_method_argument(label, node, argument_types, 0, "int", names)
+            return "str"
+        if name == "env_var":
+            self.check_positional_arity(label, node, 1, 1)
+            return "str"
+        if name == "exit_with":
+            self.check_positional_arity(label, node, 1, 1)
+            return "None"
+        if name == "file_exists" or name == "read_text":
+            self.check_positional_arity(label, node, 1, 1)
+            self.check_method_argument(label, node, argument_types, 0, "str", names)
+            if name == "file_exists":
+                return "bool"
+            return "str"
+        if name == "write_text":
+            self.check_positional_arity(label, node, 2, 2)
+            self.check_method_argument(label, node, argument_types, 0, "str", names)
+            self.check_method_argument(label, node, argument_types, 1, "str", names)
+            return "bool"
+        if name == "run_command":
+            self.check_positional_arity(label, node, 1, 1)
+            self.check_method_argument(label, node, argument_types, 0, "str", names)
+            return "int"
+        if name == "text_find":
+            self.check_positional_arity(label, node, 3, 3)
+            self.check_method_argument(label, node, argument_types, 0, "str", names)
+            self.check_method_argument(label, node, argument_types, 1, "str", names)
+            self.check_method_argument(label, node, argument_types, 2, "int", names)
+            return "int"
+        if name == "text_strip":
+            self.check_positional_arity(label, node, 1, 1)
+            self.check_method_argument(label, node, argument_types, 0, "str", names)
+            return "str"
+        if name == "text_ord":
+            self.check_positional_arity(label, node, 1, 1)
+            return "int"
+        return "Any"
+
+    def container_method_call(
+        self,
+        owner_type: str,
+        name: str,
+        node: Any,
+        argument_types: list[str],
+        names: Any,
+    ) -> str:
+        """Check common methods of typed lists, mappings, tuples and strings."""
+        base_name: str = owner_type.split("[")[0]
+        arguments: list[str] = self.type_arguments(owner_type)
+        element: str = "Any"
+        key_type: str = "Any"
+        value_type: str = "Any"
+        if len(arguments) > 0:
+            element = arguments[0]
+            key_type = arguments[0]
+        if len(arguments) > 1:
+            value_type = arguments[1]
+        label: str = base_name + "." + name
+        if base_name == "list":
+            if name == "append":
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(label, node, argument_types, 0, element, names)
+                return "None"
+            if name == "extend":
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(
+                    label, node, argument_types, 0, "list[" + element + "]", names
+                )
+                return "None"
+            if name == "pop":
+                self.check_positional_arity(label, node, 0, 1)
+                self.check_method_argument(label, node, argument_types, 0, "int", names)
+                return element
+            if name == "insert":
+                self.check_positional_arity(label, node, 2, 2)
+                self.check_method_argument(label, node, argument_types, 0, "int", names)
+                self.check_method_argument(label, node, argument_types, 1, element, names)
+                return "None"
+            if name == "remove":
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(label, node, argument_types, 0, element, names)
+                return "None"
+            if name == "index" or name == "count":
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(label, node, argument_types, 0, element, names)
+                return "int"
+            if name == "sort" or name == "reverse" or name == "clear":
+                self.check_positional_arity(label, node, 0, 0)
+                return "None"
+            if name == "copy":
+                self.check_positional_arity(label, node, 0, 0)
+                return owner_type
+        elif base_name == "dict":
+            if name == "get" or name == "pop":
+                self.check_positional_arity(label, node, 1, 2)
+                self.check_method_argument(label, node, argument_types, 0, key_type, names)
+                if len(argument_types) > 1:
+                    return self.merge_types(value_type, argument_types[1], names)
+                return value_type
+            if name == "keys" or name == "values":
+                self.check_positional_arity(label, node, 0, 0)
+                if name == "keys":
+                    return "list[" + key_type + "]"
+                return "list[" + value_type + "]"
+            if name == "items":
+                self.check_positional_arity(label, node, 0, 0)
+                return "list[tuple[" + key_type + ", " + value_type + "]]"
+            if name == "setdefault":
+                self.check_positional_arity(label, node, 1, 2)
+                self.check_method_argument(label, node, argument_types, 0, key_type, names)
+                self.check_method_argument(label, node, argument_types, 1, value_type, names)
+                return value_type
+            if name == "update":
+                return "None"
+            if name == "copy":
+                self.check_positional_arity(label, node, 0, 0)
+                return owner_type
+            if name == "clear":
+                self.check_positional_arity(label, node, 0, 0)
+                return "None"
+        elif base_name == "tuple":
+            if name == "index" or name == "count":
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(
+                    label, node, argument_types, 0, self.element_type(owner_type, names), names
+                )
+                return "int"
+        elif base_name == "str":
+            if name in (
+                "upper", "lower", "strip", "lstrip", "rstrip", "title",
+                "capitalize", "casefold",
+            ):
+                self.check_positional_arity(label, node, 0, 0)
+                return "str"
+            if name == "splitlines":
+                self.check_positional_arity(label, node, 0, 0)
+                return "list[str]"
+            if name == "split" or name == "rsplit":
+                self.check_positional_arity(label, node, 0, 1)
+                self.check_method_argument(label, node, argument_types, 0, "str", names)
+                return "list[str]"
+            if name in ("isalpha", "isalnum", "isdigit", "isspace"):
+                self.check_positional_arity(label, node, 0, 0)
+                return "bool"
+            if name == "startswith" or name == "endswith":
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(label, node, argument_types, 0, "str", names)
+                return "bool"
+            if name in ("find", "rfind", "index", "rindex", "count"):
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(label, node, argument_types, 0, "str", names)
+                return "int"
+            if name == "replace":
+                self.check_positional_arity(label, node, 2, 2)
+                self.check_method_argument(label, node, argument_types, 0, "str", names)
+                self.check_method_argument(label, node, argument_types, 1, "str", names)
+                return "str"
+            if name == "join":
+                self.check_positional_arity(label, node, 1, 1)
+                self.check_method_argument(label, node, argument_types, 0, "list[str]", names)
+                return "str"
+            if name == "format" or name == "format_map":
+                return "str"
+            if name == "encode":
+                self.check_positional_arity(label, node, 0, 1)
+                return "Any"
+        self.error(
+            UNKNOWN_ATTRIBUTE,
+            owner_type + " has no method '" + name + "'",
+            node.func,
+        )
+        return "Any"
+
+    def infer_call(
+        self, node: Any, names: Any, super_receiver: bool = False
+    ) -> str:
+        """Check a known function call and infer its result."""
+        argument_types: list[str] = []
+        for argument in node.args:
+            argument_types.append(self.infer(argument, names))
+        keyword_types: list[str] = []
+        for keyword in node.keywords:
+            keyword_types.append(self.infer(keyword.value, names))
+        if node.func.kind == "Attribute":
+            receiver: Any = node.func.value
+            owner_type: str = "Any"
+            if (
+                receiver.kind == "Call"
+                and receiver.func.kind == "Name"
+                and receiver.func.id == "super"
+            ):
+                owner_type = self.infer_call(receiver, names, True)
+            else:
+                owner_type = self.infer(receiver, names)
+            if (
+                owner_type.startswith("Option")
+                or owner_type == "Option"
+                or owner_type.startswith("Result")
+                or owner_type == "Result"
+            ):
+                return self.adt_method_call(
+                    owner_type,
+                    node.func.attr,
+                    node,
+                    argument_types,
+                    keyword_types,
+                    names,
+                )
+            if (
+                owner_type.startswith("list[")
+                or owner_type.startswith("dict[")
+                or owner_type.startswith("tuple[")
+                or owner_type.startswith("set[")
+                or owner_type == "str"
+                or owner_type == "list"
+                or owner_type == "dict"
+                or owner_type == "tuple"
+                or owner_type == "set"
+            ):
+                return self.container_method_call(
+                    owner_type,
+                    node.func.attr,
+                    node,
+                    argument_types,
+                    names,
+                )
+            signature: str = names.method_of(owner_type, node.func.attr)
+            if signature != "":
+                skip_receiver: bool = True
+                if node.func.value.kind == "Name":
+                    if names.is_class(node.func.value.id):
+                        skip_receiver = False
+                return self.check_signature(
+                    owner_type + "." + node.func.attr,
+                    signature,
+                    node,
+                    argument_types,
+                    keyword_types,
+                    names,
+                    skip_receiver,
+                )
+            if names.is_class(owner_type):
+                self.error(
+                    UNKNOWN_ATTRIBUTE,
+                    owner_type + " has no method '" + node.func.attr + "'",
+                    node.func,
+                )
+            return "Any"
+        if node.func.kind != "Name":
+            self.infer(node.func, names)
+            return "Any"
+        name: str = node.func.id
+        if name in PRIMITIVES:
+            return self.primitive_call(name, node, argument_types, names)
+        if name in BUILTINS and name != "super":
+            return self.builtin_call(name, node, argument_types, names)
+        function: str = names.function_of(name)
+        if function != "":
+            return self.check_signature(
+                name,
+                function,
+                node,
+                argument_types,
+                keyword_types,
+                names,
+                False,
+            )
+        if not self.resolve(names, name):
+            self.error(UNDEFINED_NAME, "name '" + name + "' is not defined", node.func)
+            return "Any"
+        if name == "len" or name == "ord" or name == "text_find":
+            return "int"
+        if name == "int":
+            return "int"
+        if name == "float":
+            return "float"
+        if name == "str" or name == "repr" or name == "text_strip":
+            return "str"
+        if name == "bool" or name == "isinstance":
+            return "bool"
+        if name == "print" or name == "print_error":
+            return "None"
+        if name == "range":
+            return "list[int]"
+        if name == STATE:
+            return STATE
+        if name == "super":
+            base_names: list[str] = names.bases_of(names.class_name)
+            if (
+                super_receiver
+                and len(node.args) == 0
+                and len(node.keywords) == 0
+                and names.class_name != ""
+                and len(base_names) > 0
+            ):
+                return base_names[0]
+            self.unsupported(
+                node,
+                "super() is verifiable only as the receiver of a method call "
+                "inside a derived class method",
+            )
+            return "Any"
+        if name == "Some" or name == "Ok" or name == "Err":
+            if len(node.args) != 1 or len(node.keywords) > 0:
+                self.error(
+                    ARITY_MISMATCH,
+                    name + "() expects exactly one positional argument",
+                    node,
+                )
+            payload: str = "Any"
+            if len(argument_types) > 0:
+                payload = argument_types[0]
+            if name == "Some":
+                return "Option[" + payload + "]"
+            if name == "Ok":
+                return "Result[" + payload + ", Any]"
+            return "Result[Any, " + payload + "]"
+        if name == "Nothing":
+            self.error(
+                ARITY_MISMATCH,
+                "Nothing is a value; write it without parentheses",
+                node,
+            )
+            return "Option[Any]"
+        if names.is_class(name):
+            initializer: str = names.method_of(name, "__init__")
+            if initializer != "":
+                self.check_signature(
+                    name + ".__init__",
+                    initializer,
+                    node,
+                    argument_types,
+                    keyword_types,
+                    names,
+                    True,
+                )
+            return name
+        return "Any"
+
+
+class CheckRequest:
+    """The module and path a ``@tactic`` checking pass needs."""
+
+    module: Any
+    path: str
+
+    def __init__(self, module: Any, path: str) -> None:
+        self.module = module
+        self.path = path
+
+
+def check_module(module: Any, path: str) -> Any:
+    """Check ``module`` and return a :class:`CheckReport`."""
+    checker: Any = Checker(path)
+    return checker.check(module)
+
+
+@invariant
+def verdict_is_sound(state: State) -> bool:
+    """Every verdict agrees with the diagnostics it carries."""
+    payload: Any = state.data
+    if not isinstance(payload, Result):
+        return True
+    if payload.is_err:
+        return isinstance(payload.error, str) and len(payload.error) > 0
+    verdict: Any = payload.value
+    return verdict.sound()
+
+
+@tactic
+def analyse(state: State) -> Any:
+    """Check ``state.data.module`` and return ``Ok(report)``/``Err(message)``."""
+    request: Any = state.data
+    report: Any = check_module(request.module, request.path)
+    if report.ok():
+        return Ok(report)
+    return Err(report.format())

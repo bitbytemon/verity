@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Verity icon proposals</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.5 "Segoe UI", sans-serif;
+      background: #071711;
+      color: #e7f5ee;
+      --emerald: #10b981;
+      --muted: #9ab5a8;
+      --panel: #0c2118;
+      --line: #204333;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; padding: 48px 0 72px; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { margin-bottom: 8px; font-size: clamp(2rem, 5vw, 3.25rem); line-height: 1.1; }
+    h2 { margin: 0 0 16px; font-size: 1.35rem; }
+    h3 { margin: 0; font-size: 1.15rem; }
+    p { color: var(--muted); }
+    .eyebrow { margin-bottom: 8px; color: var(--emerald); font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+    .intro { max-width: 760px; margin-bottom: 32px; font-size: 1.05rem; }
+    section { margin-top: 42px; }
+    .panel, .candidate { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+    .panel { padding: 22px; }
+    .lineup { display: flex; flex-wrap: wrap; gap: 12px; }
+    .language { display: flex; align-items: center; gap: 8px; min-width: 112px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: #081912; }
+    .language b { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 6px; background: #132d22; color: var(--ink); font-size: 17px; font-weight: 800; letter-spacing: -.05em; }
+    .language .selected-mark { padding: 0; overflow: hidden; }
+    .selected-mark img { display: block; width: 34px; height: 34px; }
+    .language small { color: var(--muted); }
+    .python { --ink: #ffd343; color: #3776ab; }
+    .go { --ink: #00add8; }
+    .rust { --ink: #d7d0c8; }
+    .javascript { --ink: #171717; background: #f7df1e !important; }
+    .typescript { --ink: #fff; background: #3178c6 !important; }
+    .cmark { --ink: #a8c7ff; }
+    .haskell { --ink: #c9a7f5; font-size: 21px !important; }
+    .elixir { --ink: #cba7ed; }
+    .zig { --ink: #f7a640; }
+    .swift { --ink: #ff8757; }
+    .fine-print { margin: 14px 0 0; font-size: .88rem; }
+    .winner { display: grid; grid-template-columns: 90px 1fr; gap: 20px; align-items: center; border-color: #16865f; }
+    .winner img { width: 80px; height: 80px; }
+    .winner strong { color: #e7f5ee; }
+    .winner p { margin: 8px 0 0; }
+    .cards { display: grid; gap: 14px; }
+    .candidate { padding: 18px; }
+    .candidate-head { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; margin-bottom: 12px; }
+    .candidate-head span { color: var(--emerald); font-size: .8rem; font-weight: 700; letter-spacing: .1em; }
+    .concept { color: #e7f5ee; margin-bottom: 4px; }
+    .rationale { max-width: 920px; margin-bottom: 16px; }
+    .samples { display: flex; flex-wrap: wrap; gap: 10px; }
+    figure { display: grid; justify-items: center; gap: 4px; min-width: 72px; margin: 0; padding: 8px; border-radius: 8px; background: #071711; }
+    figure img { object-fit: contain; }
+    figcaption { color: var(--muted); font-size: .75rem; }
+    .size64 { width: 64px; height: 64px; }
+    .size32 { width: 32px; height: 32px; }
+    .size16 { width: 16px; height: 16px; margin: 24px; }
+    .mono { filter: grayscale(1); }
+    .feedback { display: grid; grid-template-columns: minmax(150px, .7fr) 2fr; gap: 8px 18px; margin: 0; }
+    .feedback dt { color: #e7f5ee; font-weight: 700; }
+    .feedback dd { margin: 0; color: var(--muted); }
+    code { color: #a8efd1; }
+
+    @media (max-width: 580px) {
+      main { padding-top: 30px; }
+      .winner { grid-template-columns: 1fr; }
+      .feedback { grid-template-columns: 1fr; }
+      .feedback dd { margin-bottom: 8px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Identity exploration · 8 original marks</p>
+      <h1>Verity icon proposals</h1>
+      <p class="intro">Verity is a statically verified, strictly typed language with a Python-shaped surface and a native compiler. The mark should read like a programming-language glyph, not a mascot: precise, emerald, and clear at small sizes.</p>
+    </header>
+
+    <section class="panel" aria-labelledby="lineup-title">
+      <h2 id="lineup-title">Language-logo lineup</h2>
+      <div class="lineup" aria-label="Simplified wordmark references">
+        <div class="language"><b class="python">Py</b><small>Python</small></div>
+        <div class="language"><b class="go">Go</b><small>Go</small></div>
+        <div class="language"><b class="rust">R</b><small>Rust</small></div>
+        <div class="language"><b class="javascript">JS</b><small>JavaScript</small></div>
+        <div class="language"><b class="typescript">TS</b><small>TypeScript</small></div>
+        <div class="language"><b class="cmark">C</b><small>C</small></div>
+        <div class="language"><b class="haskell">λ</b><small>Haskell</small></div>
+        <div class="language"><b class="elixir">Ex</b><small>Elixir</small></div>
+        <div class="language"><b class="zig">Z</b><small>Zig</small></div>
+        <div class="language"><b class="swift">S</b><small>Swift</small></div>
+        <div class="language"><b class="selected-mark"><img src="candidates/05-proof-dag.svg" alt="Selected Verity V"></b><small>Verity</small></div>
+      </div>
+      <p class="fine-print">The reference strip uses locally styled wordmark/symbol stand-ins and familiar brand colors for visual scale only; no third-party logo artwork is bundled. The selected mark has a transparent canvas; dark preview surfaces show its contrast, with <code>#10B981</code> as its primary accent.</p>
+    </section>
+
+    <section class="panel winner" aria-labelledby="winner-title">
+      <img src="candidates/05-proof-dag.svg" alt="The selected Verity V">
+      <div>
+        <p class="eyebrow">Selected direction</p>
+        <h2 id="winner-title">05 · Verity V</h2>
+        <p><strong>A bold, single-color V carries Verity's initial.</strong> The standalone glyph reads clearly at small sizes and fits naturally beside programming-language icons; the banner retains the connected proof-DAG mark.</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="candidates-title">
+      <h2 id="candidates-title">Candidate comparison</h2>
+      <div class="cards">
+        <article class="candidate">
+          <div class="candidate-head"><h3>01 · Stepped V monogram</h3><span>TYPOGRAPHIC</span></div>
+          <p class="concept">A squared V monogram made from two deliberate strokes that meet at a precise point.</p>
+          <p class="rationale">A direct project initial makes it read as a language mark at a glance. Emerald makes the glyph distinctive, while its simple geometry stays legible at small sizes.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/01-verity-monogram.svg" alt="Stepped V monogram at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/01-verity-monogram.svg" alt="Stepped V monogram at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/01-verity-monogram.svg" alt="Stepped V monogram at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/01-verity-monogram.svg" alt="Stepped V monogram in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+
+        <article class="candidate">
+          <div class="candidate-head"><h3>02 · Type gate</h3><span>BOUNDARY</span></div>
+          <p class="concept">Two scope brackets admit a single value through a strict type boundary.</p>
+          <p class="rationale">The bracket vocabulary fits editor and compiler tooling, while the central value gives it a different silhouette from a wordmark. Emerald emphasizes the checked path; it is architectural geometry, not a creature or a fantasy symbol.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/02-type-gate.svg" alt="Type gate brackets at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/02-type-gate.svg" alt="Type gate brackets at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/02-type-gate.svg" alt="Type gate brackets at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/02-type-gate.svg" alt="Type gate brackets in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+
+        <article class="candidate">
+          <div class="candidate-head"><h3>03 · Compiler stair</h3><span>TRANSFORM</span></div>
+          <p class="concept">Three rising, joined stages reduce a source module to a compiled result.</p>
+          <p class="rationale">The stair reads as a compact pipeline or incremental build rather than a generic arrow. Its bold green blocks compare well with geometric language marks and remain simple in monochrome; nothing in the silhouette suggests a mascot.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/03-compile-stair.svg" alt="Compiler stair mark at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/03-compile-stair.svg" alt="Compiler stair mark at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/03-compile-stair.svg" alt="Compiler stair mark at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/03-compile-stair.svg" alt="Compiler stair mark in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+
+        <article class="candidate">
+          <div class="candidate-head"><h3>04 · Layer merge</h3><span>COMPOSITION</span></div>
+          <p class="concept">Two aligned planes represent composing a familiar surface with a deeper implementation.</p>
+          <p class="rationale">Stacked modules fit a language built from a frontend, verification model, and native backend, and the repeated diamond form feels at home among abstract language logos. The emerald planes work as a single tone and avoid literal Python or fantasy imagery.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/04-layer-merge.svg" alt="Layer merge mark at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/04-layer-merge.svg" alt="Layer merge mark at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/04-layer-merge.svg" alt="Layer merge mark at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/04-layer-merge.svg" alt="Layer merge mark in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+
+        <article class="candidate">
+          <div class="candidate-head"><h3>05 · Verity V</h3><span>SELECTED</span></div>
+          <p class="concept">A bold letter V is the standalone language icon; the connected proof-DAG version is reserved for the banner.</p>
+          <p class="rationale">The direct initial is familiar beside programming-language icons, remains legible at small sizes, and reproduces cleanly in one color.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/05-proof-dag.svg" alt="Proof DAG mark at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/05-proof-dag.svg" alt="Proof DAG mark at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/05-proof-dag.svg" alt="Proof DAG mark at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/05-proof-dag.svg" alt="Proof DAG mark in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+
+        <article class="candidate">
+          <div class="candidate-head"><h3>06 · Verity wordmark</h3><span>FULL NAME</span></div>
+          <p class="concept">A compact, custom-drawn Verity spells the project name in one square mark.</p>
+          <p class="rationale">This is the most explicit name lockup and clearly belongs beside wordmark-led language brands. The complete sequence is denser at 16px than the V alone, but remains a simple emerald typographic mark.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/06-verity-wordmark.svg" alt="Verity wordmark at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/06-verity-wordmark.svg" alt="Verity wordmark at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/06-verity-wordmark.svg" alt="Verity wordmark at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/06-verity-wordmark.svg" alt="Verity wordmark in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+
+        <article class="candidate">
+          <div class="candidate-head"><h3>07 · Native lowering</h3><span>BACKEND</span></div>
+          <p class="concept">A source module passes through a transformation into a native output block.</p>
+          <p class="rationale">This makes the Python-shaped source-to-C/native workflow concrete and has a crisp, software-diagram silhouette. Emerald highlights the transformation; it is more literal than the winner but remains a neutral tool glyph, with no animal or fantasy references.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/07-native-lowering.svg" alt="Native lowering mark at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/07-native-lowering.svg" alt="Native lowering mark at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/07-native-lowering.svg" alt="Native lowering mark at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/07-native-lowering.svg" alt="Native lowering mark in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+
+        <article class="candidate">
+          <div class="candidate-head"><h3>08 · V node lockup</h3><span>TYPOGRAPHIC</span></div>
+          <p class="concept">A bold V connects three verification nodes into a compact, geometric mark.</p>
+          <p class="rationale">The V carries the name while its connected nodes echo the language's proof graph. It remains legible at small sizes and works in monochrome.</p>
+          <div class="samples">
+            <figure><img class="size64" src="candidates/08-v-graph.svg" alt="V node lockup at full size"><figcaption>64 · full</figcaption></figure>
+            <figure><img class="size32" src="candidates/08-v-graph.svg" alt="V node lockup at 32 pixels"><figcaption>32 px</figcaption></figure>
+            <figure><img class="size16" src="candidates/08-v-graph.svg" alt="V node lockup at 16 pixels"><figcaption>16 px</figcaption></figure>
+            <figure><img class="size64 mono" src="candidates/08-v-graph.svg" alt="V node lockup in monochrome"><figcaption>Mono</figcaption></figure>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="feedback-title">
+      <h2 id="feedback-title">Feedback addressed by the selected mark</h2>
+      <dl class="feedback">
+        <dt>Legibility</dt><dd>The V-shaped graph stays clear at 16 × 16, 32 × 32, and 180 × 180, and the mark holds in monochrome.</dd>
+        <dt>Product fit</dt><dd>The standalone V reads as Verity's initial beside other language icons; the banner uses the connected proof mark.</dd>
+        <dt>Ownable shape</dt><dd>The graph's converging paths form a distinctive V tied directly to Verity.</dd>
+        <dt>Keeps the name</dt><dd>The V-shaped mark and Verity wordmark reinforce the same identity.</dd>
+        <dt>Keeps emerald</dt><dd><code>#10B981</code> remains the mark's primary color, with a transparent canvas that adapts to its surroundings.</dd>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>

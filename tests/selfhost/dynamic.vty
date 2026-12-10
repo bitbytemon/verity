@@ -1,0 +1,55 @@
+"""`Any`: one binding, many kinds, through the runtime's tagged value."""
+
+
+def identity(item: Any) -> Any:
+    """Hand `item` straight back."""
+    return item
+
+
+def describe(item: Any) -> str:
+    """Name what `item` holds, by comparing it with the values it could be."""
+    if item == None:
+        return "none"
+    if item == True:
+        return "true"
+    if item == 0:
+        return "zero"
+    return "other"
+
+
+value: Any = None
+print(value)
+value = 42
+print(value)
+value = 1.5
+print(value)
+value = "text"
+print(value)
+value = True
+print(value)
+
+if value:
+    print("truthy")
+value = 0
+if value:
+    print("still truthy")
+else:
+    print("falsy")
+
+count: Any = 2
+print(int(count) + 1)
+print(float(count) / 2)
+print(str(count) + "!")
+print(bool(count))
+print(count == 2)
+print(count == 2.0)
+print(count != "2")
+print(count == "2")
+
+print(identity("x"))
+print(identity(None))
+print(identity(4))
+print(describe(None))
+print(describe(True))
+print(describe(0))
+print(describe(5))

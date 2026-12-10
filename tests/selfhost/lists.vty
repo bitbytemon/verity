@@ -1,0 +1,28 @@
+"""`list[str]`: the empty literal, append, clear, a subscript, len() and truth."""
+
+
+def build(prefix: str) -> list[str]:
+    """Answer the names `prefix` heads, plus a tail that is not prefixed."""
+    names: list[str] = []
+    names.append(prefix + "1")
+    names.append(prefix + "2")
+    names.append("tail")
+    return names
+
+
+names: list[str] = build("item-")
+print(len(names))
+print(names[0])
+print(names[2])
+index: int = 0
+while index < len(names):
+    print(names[index])
+    index = index + 1
+if names:
+    print("full")
+names.clear()
+print(len(names))
+if names:
+    print("never")
+else:
+    print("empty")

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Composed compiler layers</title>
+  <path d="M12 0H52A12 12 0 0 1 64 12V52A12 12 0 0 1 52 64H12A12 12 0 0 1 0 52V12A12 12 0 0 1 12 0Z" fill="#071711"/>
+  <path fill="#10B981" d="M9 22L32 11L55 22L32 33Z"/>
+  <path fill="#10B981" d="M9 41L32 30L55 41L32 52Z"/>
+</svg>

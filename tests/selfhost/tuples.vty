@@ -1,0 +1,59 @@
+"""Tuple constants, `for` over a container, and the `in` operator."""
+
+OPERATORS: tuple[str, ...] = (
+    "**=", "//=", "==", "+", "-",
+)
+
+NAMES: tuple[str, ...] = ("if", "else", "for", "while")
+
+
+def names() -> tuple[str, ...]:
+    """The names to walk, so that one loop reads a call, not a constant."""
+    return NAMES
+
+
+def rank(text: str) -> int:
+    """The position of `text` among the names, or -1 when it is not one."""
+    if text in names():
+        return names().index(text)
+    return -1
+
+
+def tally() -> int:
+    """How many operators are also names."""
+    total: int = 0
+    for candidate in OPERATORS:
+        for name in NAMES:
+            if candidate == name:
+                total = total + 1
+    return total
+
+
+def first_long() -> str:
+    """The first name longer than two characters, or a marker when none is."""
+    chosen: str = "-"
+    for name in names():
+        if len(name) > 2:
+            chosen = name
+            break
+    return chosen
+
+
+print(len(OPERATORS))
+print(OPERATORS[0])
+print(OPERATORS[4])
+print(OPERATORS.index("+"))
+print(OPERATORS.count("**="))
+print(rank("else"))
+print(rank("while"))
+print(rank("match"))
+print(tally())
+print("for" in NAMES)
+print("match" in NAMES)
+print(first_long())
+for candidate in OPERATORS:
+    print(candidate)
+for name in names():
+    if name == "else":
+        continue
+    print(name)

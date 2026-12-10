@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Stepped V monogram</title>
+  <path d="M12 0H52A12 12 0 0 1 64 12V52A12 12 0 0 1 52 64H12A12 12 0 0 1 0 52V12A12 12 0 0 1 12 0Z" fill="#071711"/>
+  <path fill="#10B981" d="M10 12H22L32 39L42 12H54L37 53H27Z"/>
+</svg>

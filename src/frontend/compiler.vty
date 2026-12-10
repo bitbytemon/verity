@@ -1,0 +1,1608 @@
+"""The self-hosted compiler: ``CodeObject`` lowering for the Verity subset.
+
+This is the third stage of the bootstrap frontend.  It walks the node
+vocabulary of :mod:`verity.bootstrap.ast` and emits the same bytecode as
+:mod:`verity.compiler`: interned constant/name/varname pools, absolute jump
+targets, one line and column table entry per instruction, and one nested
+``CodeObject`` per function and class body.
+
+Errors are reported instead of raised, because Verity has no ``try``:
+:class:`CompileOutcome` carries either the code object or the diagnostics, so
+the frontend can turn a failure into ``Err(message)``.  The module also
+publishes a ``@tactic`` wrapper (:func:`lower`) so the pipeline can lower a
+module inside a verification scope and have the VM record the invocation.
+"""
+
+from verity.adt import Result
+from verity.dag import State, invariant, tactic
+from verity.errors import VerityRuntimeError
+from verity.opcodes import CodeObject, Instruction, Opcode, Param
+
+#: Binary operators, keyed by their source spelling.
+BINARY_OPS: dict[str, Any] = {
+    "+": Opcode.BINARY_ADD,
+    "-": Opcode.BINARY_SUBTRACT,
+    "*": Opcode.BINARY_MULTIPLY,
+    "/": Opcode.BINARY_TRUE_DIVIDE,
+    "//": Opcode.BINARY_FLOOR_DIVIDE,
+    "%": Opcode.BINARY_MODULO,
+    "**": Opcode.BINARY_POWER,
+    "@": Opcode.BINARY_MATRIX_MULTIPLY,
+    "<<": Opcode.BINARY_LSHIFT,
+    ">>": Opcode.BINARY_RSHIFT,
+    "&": Opcode.BINARY_AND,
+    "|": Opcode.BINARY_OR,
+    "^": Opcode.BINARY_XOR,
+}
+
+#: Prefix operators, keyed by their source spelling.
+UNARY_OPS: dict[str, Any] = {
+    "-": Opcode.UNARY_NEGATIVE,
+    "+": Opcode.UNARY_POSITIVE,
+    "~": Opcode.UNARY_INVERT,
+    "not": Opcode.UNARY_NOT,
+}
+
+#: Comparison operators the VM understands (the text is the emitted argument).
+COMPARE_OPS: tuple[str, ...] = (
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "is",
+    "is not",
+    "in",
+    "not in",
+)
+
+#: Names that create a verification scope (aliases in ``verity.adt``).
+SCOPE_BUILDERS: tuple[str, ...] = ("verification_scope", "VerificationScope")
+#: Decorator names marking a function as a tactic.
+TACTIC_DECORATORS: tuple[str, ...] = ("tactic",)
+#: Attribute names of builders reachable through a module (``dag.tactic``).
+BUILDER_ATTRS: tuple[str, ...] = (
+    "verification_scope",
+    "VerificationScope",
+    "tactic",
+    "scope",
+    "verification",
+)
+
+
+def append_unique(items: list[Any], item: Any) -> None:
+    """Append ``item`` unless it is already present."""
+    if item not in items:
+        items.append(item)
+
+
+def same_constant(left: Any, right: Any) -> bool:
+    """True when two constants share a type and a value.
+
+    ``1``, ``1.0`` and ``True`` compare equal but the VM keeps them apart, so
+    the pool has to intern them as separate entries.
+
+    The value comparison runs first: the intern scan mostly meets entries that
+    are not equal at all, and those can stop before any ``isinstance`` call.
+    """
+    if left is None or right is None:
+        return left is None and right is None
+    if not (left == right):
+        return False
+    if isinstance(left, str) != isinstance(right, str):
+        return False
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, float) != isinstance(right, float):
+        return False
+    if isinstance(left, int) != isinstance(right, int):
+        return False
+    return True
+
+
+def remove_name(items: list[Any], name: Any) -> None:
+    """Drop ``name`` from ``items`` if it is there."""
+    if name in items:
+        items.remove(name)
+
+
+class CompileOutcome:
+    """Result of a compilation: a code object or a list of messages."""
+
+    code: Any
+    errors: list[Any]
+
+    def __init__(self, code: Any, errors: list[Any]) -> None:
+        self.code = code
+        self.errors = errors
+
+    def ok(self) -> bool:
+        """True when every instruction stream was lowered."""
+        return len(self.errors) == 0
+
+    def describe(self) -> str:
+        """Join every diagnostic into one line."""
+        return "; ".join(self.errors)
+
+    def unwrap(self) -> Any:
+        """Return the code object, or raise when lowering failed."""
+        if not self.ok():
+            raise VerityRuntimeError(self.describe(), phase="bootstrap")
+        return self.code
+
+    def count(self) -> int:
+        """Number of diagnostics."""
+        return len(self.errors)
+
+    def sound(self) -> bool:
+        """True when the outcome's verdict and its payload agree."""
+        if not self.ok():
+            return len(self.errors) > 0
+        code: Any = self.code
+        if not isinstance(code, CodeObject):
+            return False
+        return len(code.instructions) > 0
+
+
+class Loop:
+    """Loop bookkeeping used to patch ``break``/``continue`` jumps."""
+
+    continue_target: int
+    break_jumps: list[Any]
+
+    def __init__(self, continue_target: int) -> None:
+        self.continue_target = continue_target
+        self.break_jumps = []
+
+
+class Scope:
+    """Mutable state while compiling one code object."""
+
+    kind: str
+    name: str
+    qualname: str
+    params: list[Any]
+    locals: list[Any]
+    globals_declared: list[Any]
+    nonlocals_declared: list[Any]
+    instructions: list[Any]
+    consts: list[Any]
+    names: list[Any]
+    varnames: list[Any]
+    loops: list[Any]
+    scope_vars: dict[str, Any]
+    const_strs: dict[Any, int]
+    const_ints: dict[Any, int]
+    const_floats: dict[Any, int]
+    const_bools: dict[Any, int]
+    names_index: dict[str, int]
+    varnames_index: dict[str, int]
+    none_slot: int
+
+    def __init__(
+        self,
+        kind: str,
+        name: str,
+        qualname: str,
+        params: list[Any],
+        locals_: list[Any],
+        globals_: list[Any],
+        nonlocals: list[Any],
+    ) -> None:
+        self.kind = kind
+        self.name = name
+        self.qualname = qualname
+        self.params = params
+        self.locals = locals_
+        self.globals_declared = globals_
+        self.nonlocals_declared = nonlocals
+        self.instructions = []
+        self.consts = []
+        self.names = []
+        self.varnames = []
+        self.loops = []
+        self.scope_vars = {}
+        self.const_strs = {}
+        self.const_ints = {}
+        self.const_floats = {}
+        self.const_bools = {}
+        self.names_index = {}
+        self.varnames_index = {}
+        self.none_slot = -1
+
+    def intern(self, pool: dict[Any, int], value: Any) -> int:
+        """Return ``value``'s slot in ``pool``, interning it on a miss."""
+        if value in pool:
+            return pool[value]
+        self.consts.append(value)
+        slot: int = len(self.consts) - 1
+        pool[value] = slot
+        return slot
+
+    def add_const(self, value: Any) -> int:
+        """Intern ``value`` into the constant pool, returning its index.
+
+        Each constant type has its own lookup table: the pool has to keep ``1``,
+        ``1.0`` and ``True`` apart, and a table hit replaces the scan that used
+        to compare every entry already interned.  Values that are neither a
+        ``str``, ``int``, ``float``, ``bool`` nor ``None`` (``Ellipsis``, say)
+        keep the linear scan.
+        """
+        if value is None:
+            if self.none_slot < 0:
+                self.consts.append(value)
+                self.none_slot = len(self.consts) - 1
+            return self.none_slot
+        if isinstance(value, bool):
+            return self.intern(self.const_bools, value)
+        if isinstance(value, int):
+            return self.intern(self.const_ints, value)
+        if isinstance(value, str):
+            return self.intern(self.const_strs, value)
+        if isinstance(value, float):
+            return self.intern(self.const_floats, value)
+        index: int = 0
+        while index < len(self.consts):
+            if same_constant(self.consts[index], value):
+                return index
+            index = index + 1
+        self.consts.append(value)
+        return len(self.consts) - 1
+
+    def add_name(self, name: str) -> int:
+        """Intern ``name`` into the global/builtin name pool."""
+        if name in self.names_index:
+            return self.names_index[name]
+        self.names.append(name)
+        slot: int = len(self.names) - 1
+        self.names_index[name] = slot
+        return slot
+
+    def add_varname(self, name: str) -> int:
+        """Intern ``name`` into the fast-local name pool."""
+        if name in self.varnames_index:
+            return self.varnames_index[name]
+        self.varnames.append(name)
+        slot: int = len(self.varnames) - 1
+        self.varnames_index[name] = slot
+        return slot
+
+
+class Bindings:
+    """Names bound by one function body, plus its ``global``/``nonlocal``."""
+
+    bound: list[Any]
+    globals_declared: list[Any]
+    nonlocals_declared: list[Any]
+
+    def __init__(
+        self,
+        bound: list[Any],
+        globals_declared: list[Any],
+        nonlocals_declared: list[Any],
+    ) -> None:
+        self.bound = bound
+        self.globals_declared = globals_declared
+        self.nonlocals_declared = nonlocals_declared
+
+
+class Restore:
+    """One ``with``-bound verification scope label to put back afterwards."""
+
+    name: str
+    label: Any
+    had_label: bool
+
+    def __init__(self, name: str, label: Any, had_label: bool) -> None:
+        self.name = name
+        self.label = label
+        self.had_label = had_label
+
+
+class Compiler:
+    """Lower one Verity module to a :class:`~verity.opcodes.CodeObject` tree."""
+
+    path: str
+    scopes: list[Any]
+    line: int
+    tactics: dict[str, Any]
+    errors: list[Any]
+    used: bool
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.scopes = []
+        self.line = 0
+        self.tactics = {}
+        self.errors = []
+        self.used = False
+
+    # --------------------------------------------------------------- plumbing
+
+    def current(self) -> Any:
+        """The scope currently being compiled."""
+        if len(self.scopes) == 0:
+            raise VerityRuntimeError("compiler has no active scope", phase="compile")
+        return self.scopes[len(self.scopes) - 1]
+
+    def push_scope(
+        self,
+        kind: str,
+        name: str,
+        qualname: str,
+        params: list[Any],
+        locals_: list[Any],
+        globals_: list[Any],
+        nonlocals: list[Any],
+    ) -> Any:
+        """Open a new code object and make it current."""
+        scope: Any = Scope(kind, name, qualname, params, locals_, globals_, nonlocals)
+        self.scopes.append(scope)
+        return scope
+
+    def pop_scope(self) -> Any:
+        """Close the current code object and return it."""
+        return self.scopes.pop()
+
+    def here(self) -> int:
+        """Offset of the next instruction to be emitted."""
+        return len(self.current().instructions)
+
+    def emit(self, op: Any, arg: Any, node: Any) -> int:
+        """Append an instruction and return its offset."""
+        line: int = self.line
+        column: int = 0
+        if node is not None:
+            if node.line > 0:
+                line = node.line
+                self.line = node.line
+            column = node.column + 1
+        scope: Any = self.current()
+        scope.instructions.append(
+            Instruction(op=op, arg=arg, line=line, column=column)
+        )
+        return len(scope.instructions) - 1
+
+    def patch(self, index: int, target: int) -> None:
+        """Point the jump at ``index`` to absolute offset ``target``."""
+        scope: Any = self.current()
+        old: Any = scope.instructions[index]
+        scope.instructions[index] = Instruction(
+            op=old.op, arg=target, line=old.line, column=old.column
+        )
+
+    def const(self, value: Any) -> int:
+        """Intern ``value`` into the current constant pool."""
+        return self.current().add_const(value)
+
+    def name_slot(self, name: str) -> int:
+        """Intern ``name`` into the current name pool."""
+        return self.current().add_name(name)
+
+    def varname_slot(self, name: str) -> int:
+        """Intern ``name`` into the current fast-local pool."""
+        return self.current().add_varname(name)
+
+    def make_code(self, scope: Any) -> Any:
+        """Freeze ``scope`` into an immutable code object."""
+        lines: list[Any] = []
+        columns: list[Any] = []
+        for item in scope.instructions:
+            lines.append(item.line)
+            columns.append(item.column)
+        return CodeObject(
+            name=scope.name,
+            kind=scope.kind,
+            qualname=scope.qualname,
+            filename=self.path,
+            params=tuple(scope.params),
+            instructions=tuple(scope.instructions),
+            consts=tuple(scope.consts),
+            names=tuple(scope.names),
+            varnames=tuple(scope.varnames),
+            linetable=tuple(lines),
+            columntable=tuple(columns),
+        )
+
+    def fail(self, node: Any, label: str) -> None:
+        """Record a "not supported" diagnostic for ``node``."""
+        line: int = 0
+        if node is not None:
+            line = node.line
+        self.errors.append(
+            self.path
+            + ":"
+            + str(line)
+            + ": cannot compile "
+            + label
+            + " (not supported by the Verity bytecode compiler)"
+        )
+
+    def complain(self, node: Any, message: str) -> None:
+        """Record ``message``, prefixed with the node's line."""
+        line: int = 0
+        if node is not None:
+            line = node.line
+        self.errors.append(self.path + ":" + str(line) + ": " + message)
+
+    # ------------------------------------------------------------- entry API
+
+    def compile(self, module: Any) -> Any:
+        """Compile a parsed module into a module-level code object."""
+        if self.used:
+            self.complain(None, "this Compiler instance has already been used")
+            return CompileOutcome(None, self.errors)
+        self.used = True
+        if module is None or module.kind != "Module":
+            self.complain(None, "compile() expects a Module node")
+            return CompileOutcome(None, self.errors)
+        self.push_scope("module", "<module>", "<module>", [], [], [], [])
+        self.body(module.body)
+        self.line = 0
+        self.emit(Opcode.LOAD_CONST, self.const(None), None)
+        self.emit(Opcode.RETURN_VALUE, None, None)
+        code: Any = self.make_code(self.pop_scope())
+        return CompileOutcome(code, self.errors)
+
+    def builder_name(self, node: Any) -> Any:
+        """Return the bare builder name for ``name``/``mod.name`` references."""
+        if node is None:
+            return None
+        if node.kind == "Name":
+            if node.id in BUILDER_ATTRS:
+                return node.id
+            return None
+        if node.kind == "Attribute":
+            if node.attr in BUILDER_ATTRS:
+                return node.attr
+            return None
+        return None
+
+    # ------------------------------------------------------ name resolution
+
+    def is_fast(self, name: str) -> bool:
+        """True when ``name`` lives in a fast-local slot."""
+        scope: Any = self.current()
+        return (
+            scope.kind == "function"
+            and name in scope.locals
+            and name not in scope.globals_declared
+        )
+
+    def is_cell(self, name: str) -> bool:
+        """True when ``name`` must be read from a closure cell."""
+        scope: Any = self.current()
+        if scope.kind != "function" or name in scope.globals_declared:
+            return False
+        if name in scope.nonlocals_declared:
+            return True
+        if self.is_fast(name):
+            return False
+        index: int = len(self.scopes) - 2
+        while index >= 0:
+            outer: Any = self.scopes[index]
+            if outer.kind == "function" and name in outer.locals:
+                return True
+            index = index - 1
+        return False
+
+    def load_name(self, node: Any) -> None:
+        """Emit the load for the name node ``node``."""
+        if self.is_fast(node.id):
+            self.emit(Opcode.LOAD_FAST, self.varname_slot(node.id), node)
+        elif self.is_cell(node.id):
+            self.emit(Opcode.LOAD_DEREF, self.name_slot(node.id), node)
+        else:
+            self.emit(Opcode.LOAD_NAME, self.name_slot(node.id), node)
+
+    def store_name(self, name: str, node: Any) -> None:
+        """Emit the store for a freshly produced value."""
+        if self.is_fast(name):
+            self.emit(Opcode.STORE_FAST, self.varname_slot(name), node)
+        else:
+            scope: Any = self.current()
+            if scope.kind == "function" and name in scope.nonlocals_declared:
+                self.emit(Opcode.STORE_DEREF, self.name_slot(name), node)
+            else:
+                self.emit(Opcode.STORE_NAME, self.name_slot(name), node)
+
+    def delete_name(self, name: str, node: Any) -> None:
+        """Emit the delete for ``name``."""
+        if self.is_fast(name):
+            self.emit(Opcode.DELETE_FAST, self.varname_slot(name), node)
+        else:
+            self.emit(Opcode.DELETE_NAME, self.name_slot(name), node)
+
+    # ----------------------------------------------------------- body helpers
+
+    def body(self, statements: list[Any]) -> None:
+        """Compile every statement of a block, in order."""
+        for statement in statements:
+            self.statement(statement)
+
+    # --------------------------------------------------------- scope analysis
+
+    def analyze(self, body: list[Any]) -> Any:
+        """Return the names bound by ``body`` plus its declarations.
+
+        Nested function and class bodies are not walked: their bindings belong
+        to their own scope, only the definition name escapes.
+        """
+        bound: list[Any] = []
+        globals_declared: list[Any] = []
+        nonlocals: list[Any] = []
+        pending: list[Any] = []
+        for statement in body:
+            pending.append(statement)
+        while len(pending) > 0:
+            node: Any = pending.pop()
+            kind: str = node.kind
+            if kind == "Global":
+                for name in node.names:
+                    append_unique(globals_declared, name)
+                continue
+            if kind == "Nonlocal":
+                for name in node.names:
+                    append_unique(nonlocals, name)
+                continue
+            if kind == "FunctionDef":
+                append_unique(bound, node.name)
+                continue
+            if kind == "ClassDef":
+                append_unique(bound, node.name)
+                continue
+            if kind == "Assign":
+                for target in node.targets:
+                    self.target_names(target, bound)
+            elif kind == "AnnAssign" or kind == "AugAssign" or kind == "For":
+                self.target_names(node.target, bound)
+            elif kind == "With":
+                for item in node.items:
+                    if item.target is not None:
+                        self.target_names(item.target, bound)
+            elif kind == "Import":
+                for alias in node.names:
+                    if alias.asname is not None:
+                        append_unique(bound, alias.asname)
+                    else:
+                        append_unique(bound, alias.name.split(".")[0])
+            elif kind == "ImportFrom":
+                for alias in node.names:
+                    if alias.name != "*":
+                        if alias.asname is not None:
+                            append_unique(bound, alias.asname)
+                        else:
+                            append_unique(bound, alias.name)
+            for nested in self.nested_statements(node):
+                pending.append(nested)
+        return Bindings(bound, globals_declared, nonlocals)
+
+    def nested_statements(self, node: Any) -> list[Any]:
+        """Return every statement nested directly inside ``node``."""
+        nested: list[Any] = []
+        kind: str = node.kind
+        if kind == "If" or kind == "While" or kind == "For":
+            for item in node.body:
+                nested.append(item)
+            for item in node.orelse:
+                nested.append(item)
+        elif kind == "With":
+            for item in node.body:
+                nested.append(item)
+        return nested
+
+    def target_names(self, target: Any, out: list[Any]) -> None:
+        """Collect every name bound by an assignment target."""
+        kind: str = target.kind
+        if kind == "Name":
+            append_unique(out, target.id)
+        elif kind == "Tuple" or kind == "List":
+            for element in target.elts:
+                self.target_names(element, out)
+        elif kind == "Starred":
+            self.target_names(target.value, out)
+
+    # ------------------------------------------------------------ definitions
+
+    def params(self, param_nodes: list[Any]) -> list[Any]:
+        """Convert AST ``Param`` nodes into host ``Param`` records."""
+        positional: list[Any] = []
+        for param in param_nodes:
+            if param.binding == "positional_only" or param.binding == "positional":
+                positional.append(param)
+        default_count: int = 0
+        for param in positional:
+            if param.default is not None:
+                default_count = default_count + 1
+        first_default: int = len(positional) - default_count
+        result: list[Any] = []
+        index: int = 0
+        while index < len(positional):
+            param: Any = positional[index]
+            if index >= first_default:
+                result.append(Param(param.name, param.binding, True))
+            else:
+                result.append(Param(param.name, param.binding, False))
+            index = index + 1
+        for param in param_nodes:
+            if param.binding == "var_positional":
+                result.append(Param(param.name, "var_positional", False))
+        for param in param_nodes:
+            if param.binding == "keyword_only":
+                has_default: bool = param.default is not None
+                result.append(Param(param.name, "keyword_only", has_default))
+        for param in param_nodes:
+            if param.binding == "var_keyword":
+                result.append(Param(param.name, "var_keyword", False))
+        return result
+
+    def defaults(
+        self,
+        param_nodes: list[Any],
+        positional: list[Any],
+        keyword_only: list[Any],
+    ) -> None:
+        """Split the default expressions into positional and keyword-only."""
+        for param in param_nodes:
+            if param.binding == "positional_only" or param.binding == "positional":
+                if param.default is not None:
+                    positional.append(param.default)
+            elif param.binding == "keyword_only":
+                if param.default is not None:
+                    keyword_only.append(param.default)
+
+    def qualify(self, name: str) -> str:
+        """Return the dotted qualname for a definition called ``name``."""
+        current: str = self.current().qualname
+        if current == "" or current == "<module>":
+            return name
+        return current + "." + name
+
+    def definition_name(self, node: Any) -> Any:
+        """Return the bare name of a decorator reference."""
+        target: Any = node
+        if target.kind == "Call":
+            target = target.func
+        if target.kind == "Name":
+            return target.id
+        if target.kind == "Attribute":
+            return target.attr
+        return None
+
+    def tactic_label(self, node: Any) -> Any:
+        """Return the tactic label when ``node`` is decorated with ``@tactic``."""
+        for decorator in node.decorators:
+            if self.definition_name(decorator) not in TACTIC_DECORATORS:
+                continue
+            label: Any = node.name
+            if decorator.kind == "Call":
+                if len(decorator.args) > 0:
+                    candidate: Any = decorator.args[0]
+                    literal: bool = candidate.kind == "Constant"
+                    if literal and isinstance(candidate.value, str):
+                        label = candidate.value
+                for keyword in decorator.keywords:
+                    if keyword.arg == "name" or keyword.arg == "label":
+                        value: Any = keyword.value
+                        if value.kind == "Constant":
+                            if isinstance(value.value, str):
+                                label = value.value
+            return label
+        return None
+
+    def apply_decorators(self, decorators: list[Any], node: Any) -> None:
+        """Apply the decorators already on the stack to the object on top.
+
+        Decorator expressions are evaluated *before* the decorated object, so
+        the stack already holds ``decorator, ..., obj``: the innermost decorator
+        sits directly below ``obj`` and ``CALL_FUNCTION 1`` pops the object as
+        the argument.
+        """
+        index: int = len(decorators) - 1
+        while index >= 0:
+            self.emit(Opcode.CALL_FUNCTION, {"pos": 1, "kw": 0}, node)
+            index = index - 1
+
+    def stmt_FunctionDef(self, node: Any) -> None:
+        """Lower a ``def`` into ``LOAD_CONST code`` + ``MAKE_FUNCTION``."""
+        label: Any = self.tactic_label(node)
+        if label is not None:
+            self.tactics[node.name] = label
+        for decorator in node.decorators:
+            self.expression(decorator)
+        positional: list[Any] = []
+        keyword_only: list[Any] = []
+        self.defaults(node.params, positional, keyword_only)
+        for default in positional:
+            self.expression(default)
+        for default in keyword_only:
+            self.expression(default)
+        code: Any = self.function_code(node)
+        self.emit(Opcode.LOAD_CONST, self.const(code), node)
+        self.emit(
+            Opcode.MAKE_FUNCTION,
+            {"defaults": len(positional), "kw_defaults": len(keyword_only)},
+            node,
+        )
+        self.apply_decorators(node.decorators, node)
+        self.store_name(node.name, node)
+
+    def function_code(self, node: Any) -> Any:
+        """Compile the body of ``node`` into its own code object."""
+        params: list[Any] = self.params(node.params)
+        qualname: str = self.qualify(node.name)
+        bindings: Any = self.analyze(node.body)
+        local_names: list[Any] = []
+        for name in bindings.bound:
+            append_unique(local_names, name)
+        for param in params:
+            if param.name not in bindings.globals_declared:
+                append_unique(local_names, param.name)
+        for name in bindings.globals_declared:
+            remove_name(local_names, name)
+        for name in bindings.nonlocals_declared:
+            remove_name(local_names, name)
+        self.push_scope(
+            "function",
+            node.name,
+            qualname,
+            params,
+            local_names,
+            bindings.globals_declared,
+            bindings.nonlocals_declared,
+        )
+        self.body(node.body)
+        self.line = 0
+        self.emit(Opcode.LOAD_CONST, self.const(None), None)
+        self.emit(Opcode.RETURN_VALUE, None, None)
+        return self.make_code(self.pop_scope())
+
+    def stmt_ClassDef(self, node: Any) -> None:
+        """Lower a ``class`` into ``LOAD_CONST code`` + ``BUILD_CLASS``."""
+        for decorator in node.decorators:
+            self.expression(decorator)
+        for base in node.bases:
+            if base.kind == "Starred":
+                self.fail(node, "starred class bases")
+                return
+            self.expression(base)
+        qualname: str = self.qualify(node.name)
+        code: Any = self.class_code(node)
+        self.emit(Opcode.LOAD_CONST, self.const(code), node)
+        self.emit(
+            Opcode.BUILD_CLASS,
+            {"name": node.name, "qualname": qualname, "bases": len(node.bases)},
+            node,
+        )
+        self.apply_decorators(node.decorators, node)
+        self.store_name(node.name, node)
+
+    def class_code(self, node: Any) -> Any:
+        """Compile the body of a class into its own code object."""
+        qualname: str = self.qualify(node.name)
+        self.push_scope("class", node.name, qualname, [], [], [], [])
+        self.body(node.body)
+        self.line = 0
+        self.emit(Opcode.LOAD_CONST, self.const(None), None)
+        self.emit(Opcode.RETURN_VALUE, None, None)
+        return self.make_code(self.pop_scope())
+
+    # ----------------------------------------------------- simple statements
+
+    def stmt_Return(self, node: Any) -> None:
+        """Lower ``return``, defaulting the value to ``None``."""
+        if node.value is None:
+            self.emit(Opcode.LOAD_CONST, self.const(None), node)
+        else:
+            self.expression(node.value)
+        self.emit(Opcode.RETURN_VALUE, None, node)
+
+    def stmt_Expr(self, node: Any) -> None:
+        """Lower an expression statement; docstrings produce no code."""
+        value: Any = node.value
+        if value.kind == "Constant" and isinstance(value.value, str):
+            return
+        self.expression(value)
+        self.emit(Opcode.POP_TOP, None, node)
+
+    def stmt_Pass(self, node: Any) -> None:
+        """``pass`` is a placeholder instruction."""
+        self.emit(Opcode.NOP, None, node)
+
+    def stmt_Global(self, node: Any) -> None:
+        """``global`` only affects scope analysis."""
+        self.emit(Opcode.NOP, None, node)
+
+    def stmt_Nonlocal(self, node: Any) -> None:
+        """``nonlocal`` only affects scope analysis."""
+        self.emit(Opcode.NOP, None, node)
+
+    def stmt_Break(self, node: Any) -> None:
+        """Record a ``break`` jump to be patched at the loop exit."""
+        scope: Any = self.current()
+        if len(scope.loops) == 0:
+            self.complain(node, "'break' outside loop")
+            return
+        loop: Any = scope.loops[len(scope.loops) - 1]
+        loop.break_jumps.append(self.emit(Opcode.JUMP, None, node))
+
+    def stmt_Continue(self, node: Any) -> None:
+        """Jump back to the loop's condition or iterator step."""
+        scope: Any = self.current()
+        if len(scope.loops) == 0:
+            self.complain(node, "'continue' outside loop")
+            return
+        loop: Any = scope.loops[len(scope.loops) - 1]
+        self.emit(Opcode.JUMP, loop.continue_target, node)
+
+    def stmt_Assign(self, node: Any) -> None:
+        """Lower ``a = b = value`` sharing one value with ``DUP_TOP``."""
+        self.expression(node.value)
+        targets: list[Any] = node.targets
+        index: int = 0
+        while index < len(targets):
+            if index < len(targets) - 1:
+                self.emit(Opcode.DUP_TOP, None, node)
+            self.assign(targets[index])
+            index = index + 1
+
+    def stmt_AnnAssign(self, node: Any) -> None:
+        """Lower ``x: T = value``; a bare annotation emits nothing."""
+        if node.value is None:
+            return
+        self.expression(node.value)
+        self.assign(node.target)
+
+    def stmt_AugAssign(self, node: Any) -> None:
+        """Lower ``target op= value`` for names, attributes and subscripts."""
+        op: Any = None
+        if node.op in BINARY_OPS:
+            op = BINARY_OPS[node.op]
+        if op is None:
+            self.fail(node, "augmented assignment operator")
+            return
+        target: Any = node.target
+        if target.kind == "Name":
+            self.load_name(target)
+            self.expression(node.value)
+            self.emit(op, None, node)
+            self.store_name(target.id, node)
+        elif target.kind == "Attribute":
+            self.expression(target.value)
+            self.emit(Opcode.DUP_TOP, None, node)
+            self.emit(Opcode.LOAD_ATTR, self.name_slot(target.attr), node)
+            self.expression(node.value)
+            self.emit(op, None, node)
+            self.emit(Opcode.ROT_TWO, None, node)
+            self.emit(Opcode.STORE_ATTR, self.name_slot(target.attr), node)
+        elif target.kind == "Subscript":
+            self.expression(target.value)
+            self.expression(target.index)
+            self.emit(Opcode.DUP_TOP_TWO, None, node)
+            self.emit(Opcode.LOAD_SUBSCR, None, node)
+            self.expression(node.value)
+            self.emit(op, None, node)
+            self.emit(Opcode.ROT_THREE, None, node)
+            self.emit(Opcode.STORE_SUBSCR, None, node)
+        else:
+            self.fail(target, "augmented assignment target")
+
+    def assign(self, target: Any) -> None:
+        """Store the value on top of the stack into ``target``."""
+        kind: str = target.kind
+        if kind == "Name":
+            self.store_name(target.id, target)
+        elif kind == "Attribute":
+            self.expression(target.value)
+            self.emit(Opcode.STORE_ATTR, self.name_slot(target.attr), target)
+        elif kind == "Subscript":
+            self.expression(target.value)
+            self.expression(target.index)
+            self.emit(Opcode.STORE_SUBSCR, None, target)
+        elif kind == "Starred":
+            self.assign(target.value)
+        elif kind == "Tuple" or kind == "List":
+            elements: list[Any] = target.elts
+            starred: list[Any] = []
+            index: int = 0
+            while index < len(elements):
+                if elements[index].kind == "Starred":
+                    starred.append(index)
+                index = index + 1
+            if len(starred) > 1:
+                self.fail(target, "multiple starred targets")
+                return
+            if len(starred) == 1:
+                position: int = starred[0]
+                self.emit(
+                    Opcode.UNPACK_EX,
+                    {"before": position, "after": len(elements) - position - 1},
+                    target,
+                )
+            else:
+                self.emit(Opcode.UNPACK_SEQUENCE, len(elements), target)
+            for element in elements:
+                if element.kind == "Starred":
+                    self.assign(element.value)
+                else:
+                    self.assign(element)
+        else:
+            self.fail(target, "assignment target")
+
+    # ------------------------------------------------------------ control flow
+
+    def stmt_If(self, node: Any) -> None:
+        """Lower ``if``/``elif``/``else`` to absolute jumps."""
+        self.expression(node.test)
+        else_jump: int = self.emit(Opcode.JUMP_IF_FALSE, None, node)
+        self.body(node.body)
+        if len(node.orelse) > 0:
+            end_jump: int = self.emit(Opcode.JUMP, None, node)
+            self.patch(else_jump, self.here())
+            self.body(node.orelse)
+            self.patch(end_jump, self.here())
+        else:
+            self.patch(else_jump, self.here())
+
+    def stmt_While(self, node: Any) -> None:
+        """Lower ``while`` with its optional ``else`` block."""
+        start: int = self.here()
+        self.expression(node.test)
+        exit_jump: int = self.emit(Opcode.JUMP_IF_FALSE, None, node)
+        loop: Any = Loop(start)
+        scope: Any = self.current()
+        scope.loops.append(loop)
+        self.body(node.body)
+        scope.loops.pop()
+        self.emit(Opcode.JUMP, start, node)
+        self.patch(exit_jump, self.here())
+        if len(node.orelse) > 0:
+            self.body(node.orelse)
+        for jump in loop.break_jumps:
+            self.patch(jump, self.here())
+
+    def stmt_For(self, node: Any) -> None:
+        """Lower ``for`` with ``GET_ITER``/``FOR_ITER`` and an optional else."""
+        self.expression(node.iter)
+        self.emit(Opcode.GET_ITER, None, node)
+        start: int = self.here()
+        exit_jump: int = self.emit(Opcode.FOR_ITER, None, node)
+        self.assign(node.target)
+        loop: Any = Loop(start)
+        scope: Any = self.current()
+        scope.loops.append(loop)
+        self.body(node.body)
+        scope.loops.pop()
+        self.emit(Opcode.JUMP, start, node)
+        self.patch(exit_jump, self.here())
+        if len(node.orelse) > 0:
+            self.body(node.orelse)
+        for jump in loop.break_jumps:
+            self.patch(jump, self.here())
+
+    # -------------------------------------------------------- other statements
+
+    def stmt_Raise(self, node: Any) -> None:
+        """Lower ``raise`` with its optional ``from`` cause."""
+        if node.exc is not None:
+            self.expression(node.exc)
+            if node.cause is not None:
+                self.expression(node.cause)
+            self.emit(
+                Opcode.RAISE,
+                {"exc": True, "cause": node.cause is not None},
+                node,
+            )
+        else:
+            self.emit(Opcode.RAISE, {"exc": False, "cause": False}, node)
+
+    def stmt_Assert(self, node: Any) -> None:
+        """Lower ``assert test, message``."""
+        self.expression(node.test)
+        has_message: bool = node.msg is not None
+        if has_message:
+            self.expression(node.msg)
+        self.emit(Opcode.ASSERT, {"message": has_message}, node)
+
+    def stmt_Import(self, node: Any) -> None:
+        """Lower ``import a, b as c``."""
+        for alias in node.names:
+            self.emit(
+                Opcode.IMPORT_NAME,
+                {"name": alias.name, "fromlist": [], "level": 0},
+                node,
+            )
+            if alias.asname is not None:
+                self.store_name(alias.asname, node)
+            else:
+                self.store_name(alias.name.split(".")[0], node)
+
+    def stmt_ImportFrom(self, node: Any) -> None:
+        """Lower ``from module import a, b as c``."""
+        imported: list[Any] = []
+        for alias in node.names:
+            if alias.name == "*":
+                self.fail(node, "star import")
+                return
+            imported.append(alias.name)
+        module_name: str = ""
+        if node.module is not None:
+            module_name = node.module
+        self.emit(
+            Opcode.IMPORT_NAME,
+            {"name": module_name, "fromlist": imported, "level": node.level},
+            node,
+        )
+        aliases: list[Any] = node.names
+        index: int = 0
+        while index < len(aliases):
+            alias: Any = aliases[index]
+            if index < len(aliases) - 1:
+                self.emit(Opcode.DUP_TOP, None, node)
+            self.emit(Opcode.IMPORT_FROM, self.name_slot(alias.name), node)
+            if alias.asname is not None:
+                self.store_name(alias.asname, node)
+            else:
+                self.store_name(alias.name, node)
+            index = index + 1
+
+    def stmt_With(self, node: Any) -> None:
+        """Lower ``with verification_scope(...)`` to enter/exit opcodes."""
+        labels: list[Any] = []
+        restore: list[Any] = []
+        for item in node.items:
+            label: str = self.enter_scope(item.context)
+            labels.append(label)
+            if item.target is None:
+                self.emit(Opcode.POP_TOP, None, item.context)
+                continue
+            self.assign(item.target)
+            if item.target.kind == "Name":
+                name: str = item.target.id
+                scope: Any = self.current()
+                previous: Any = None
+                had_previous: bool = False
+                if name in scope.scope_vars:
+                    previous = scope.scope_vars[name]
+                    had_previous = True
+                restore.append(Restore(name, previous, had_previous))
+                scope.scope_vars[name] = label
+        self.body(node.body)
+        scope_after: Any = self.current()
+        for item in restore:
+            if item.had_label:
+                scope_after.scope_vars[item.name] = item.label
+            elif item.name in scope_after.scope_vars:
+                scope_after.scope_vars.pop(item.name)
+        index: int = len(labels) - 1
+        while index >= 0:
+            self.emit(Opcode.EXIT_SCOPE, labels[index], node)
+            index = index - 1
+
+    def enter_scope(self, context: Any) -> str:
+        """Lower a ``with verification_scope(...)`` context expression."""
+        builder: Any = None
+        if context.kind == "Call":
+            builder = self.builder_name(context.func)
+        if builder is None or builder not in SCOPE_BUILDERS:
+            self.fail(context, "`with` statement (only verification_scope)")
+            return "scope"
+        label: str = "scope"
+        invariants: Any = None
+        strict: Any = None
+        for keyword in context.keywords:
+            value: Any = keyword.value
+            if keyword.arg == "name":
+                if value.kind == "Constant" and isinstance(value.value, str):
+                    label = value.value
+                else:
+                    self.fail(context, "non-literal verification scope name")
+            elif keyword.arg == "strict":
+                if value.kind == "Constant" and value.value in (True, False, None):
+                    strict = value.value
+                else:
+                    self.fail(context, "non-literal verification strictness")
+            elif keyword.arg == "invariants":
+                invariants = value
+            else:
+                option: str = "verification scope option " + str(keyword.arg)
+                self.fail(context, option)
+        if len(context.args) > 0:
+            if len(context.args) > 1 or invariants is not None:
+                self.fail(context, "verification scope arguments")
+                return label
+            invariants = context.args[0]
+        argument: dict[str, Any] = {"name": label, "strict": strict}
+        if invariants is None:
+            argument["invariants"] = False
+        else:
+            self.expression(invariants)
+            argument["invariants"] = True
+        self.emit(Opcode.ENTER_SCOPE, argument, context)
+        return label
+
+    # ------------------------------------------------------------- expressions
+
+    def expr_Constant(self, node: Any) -> None:
+        """Push a literal onto the constant pool."""
+        self.emit(Opcode.LOAD_CONST, self.const(node.value), node)
+
+    def expr_Name(self, node: Any) -> None:
+        """Load a name, lowering a bare ``Nothing`` to ``MAKE_OPTION``."""
+        if node.id == "Nothing":
+            if not self.is_fast(node.id) and not self.is_cell(node.id):
+                self.emit(Opcode.MAKE_OPTION, False, node)
+                return
+        self.load_name(node)
+
+    def expr_Attribute(self, node: Any) -> None:
+        """Lower ``value.attr``."""
+        self.expression(node.value)
+        self.emit(Opcode.LOAD_ATTR, self.name_slot(node.attr), node)
+
+    def expr_Subscript(self, node: Any) -> None:
+        """Lower ``value[index]``."""
+        self.expression(node.value)
+        self.expression(node.index)
+        self.emit(Opcode.LOAD_SUBSCR, None, node)
+
+    def push_or_none(self, node: Any, owner: Any) -> None:
+        """Push ``node``, or ``None`` when the slot is absent."""
+        if node is None:
+            self.emit(Opcode.LOAD_CONST, self.const(None), owner)
+        else:
+            self.expression(node)
+
+    def expr_Slice(self, node: Any) -> None:
+        """Lower ``lower:upper[:step]`` to ``BUILD_SLICE``."""
+        if node.step is not None:
+            self.push_or_none(node.lower, node)
+            self.push_or_none(node.upper, node)
+            self.expression(node.step)
+            self.emit(Opcode.BUILD_SLICE, 3, node)
+        else:
+            self.push_or_none(node.lower, node)
+            self.push_or_none(node.upper, node)
+            self.emit(Opcode.BUILD_SLICE, 2, node)
+
+    def expr_BinOp(self, node: Any) -> None:
+        """Lower ``left op right`` for every binary operator."""
+        op: Any = None
+        if node.op in BINARY_OPS:
+            op = BINARY_OPS[node.op]
+        if op is None:
+            self.fail(node, "operator " + node.op)
+            return
+        self.expression(node.left)
+        self.expression(node.right)
+        self.emit(op, None, node)
+
+    def expr_UnaryOp(self, node: Any) -> None:
+        """Lower ``-x``, ``+x``, ``~x`` and ``not x``."""
+        op: Any = None
+        if node.op in UNARY_OPS:
+            op = UNARY_OPS[node.op]
+        if op is None:
+            self.fail(node, "unary operator " + node.op)
+            return
+        self.expression(node.operand)
+        self.emit(op, None, node)
+
+    def expr_BoolOp(self, node: Any) -> None:
+        """Lower ``and``/``or`` without duplicating the operands.
+
+        ``JUMP_IF_FALSE_OR_POP`` / ``JUMP_IF_TRUE_OR_POP`` already pop the value
+        they fall through on and keep the one they jump with, so the operands
+        must be evaluated exactly once: a ``DUP_TOP`` here would leak one value
+        per operand onto the stack.
+        """
+        is_and: bool = node.op == "and"
+        jumps: list[Any] = []
+        values: list[Any] = node.values
+        index: int = 0
+        while index < len(values) - 1:
+            self.expression(values[index])
+            if is_and:
+                jumps.append(self.emit(Opcode.JUMP_IF_FALSE_OR_POP, None, node))
+            else:
+                jumps.append(self.emit(Opcode.JUMP_IF_TRUE_OR_POP, None, node))
+            index = index + 1
+        self.expression(values[len(values) - 1])
+        for jump in jumps:
+            self.patch(jump, self.here())
+
+    def expr_Compare(self, node: Any) -> None:
+        """Lower a (possibly chained) comparison."""
+        operators: list[Any] = node.ops
+        comparators: list[Any] = node.comparators
+        names: list[Any] = []
+        for operator in operators:
+            if operator not in COMPARE_OPS:
+                self.fail(node, "comparison " + str(operator))
+                return
+            names.append(operator)
+        self.expression(node.left)
+        self.expression(comparators[0])
+        if len(operators) == 1:
+            self.emit(Opcode.COMPARE_OP, names[0], node)
+            return
+        last: int = len(operators) - 1
+        false_jumps: list[Any] = []
+        index: int = 0
+        while index < len(operators):
+            if index > 0:
+                self.expression(comparators[index])
+            if index < last:
+                self.emit(Opcode.DUP_TOP, None, node)
+                self.emit(Opcode.ROT_THREE, None, node)
+                self.emit(Opcode.COMPARE_OP, names[index], node)
+                false_jumps.append(
+                    self.emit(Opcode.JUMP_IF_FALSE_OR_POP, None, node)
+                )
+            else:
+                self.emit(Opcode.COMPARE_OP, names[index], node)
+            index = index + 1
+        end_jump: int = self.emit(Opcode.JUMP, None, node)
+        for jump in false_jumps:
+            self.patch(jump, self.here())
+        self.emit(Opcode.ROT_TWO, None, node)
+        self.emit(Opcode.POP_TOP, None, node)
+        self.patch(end_jump, self.here())
+
+    def expr_IfExp(self, node: Any) -> None:
+        """Lower ``body if test else orelse``."""
+        self.expression(node.test)
+        else_jump: int = self.emit(Opcode.JUMP_IF_FALSE, None, node)
+        self.expression(node.body)
+        end_jump: int = self.emit(Opcode.JUMP, None, node)
+        self.patch(else_jump, self.here())
+        self.expression(node.orelse)
+        self.patch(end_jump, self.here())
+
+    def expr_List(self, node: Any) -> None:
+        """Lower a list display, including ``*`` expansion."""
+        elements: list[Any] = node.elts
+        starred: bool = False
+        for element in elements:
+            if element.kind == "Starred":
+                starred = True
+        if starred:
+            self.emit(Opcode.BUILD_LIST, 0, node)
+            for element in elements:
+                if element.kind == "Starred":
+                    self.expression(element.value)
+                    self.emit(Opcode.LIST_EXTEND, 1, element)
+                else:
+                    self.expression(element)
+                    self.emit(Opcode.LIST_APPEND, 1, element)
+            return
+        for element in elements:
+            self.expression(element)
+        self.emit(Opcode.BUILD_LIST, len(elements), node)
+
+    def expr_Tuple(self, node: Any) -> None:
+        """Lower a tuple display, including ``*`` expansion."""
+        elements: list[Any] = node.elts
+        starred: bool = False
+        for element in elements:
+            if element.kind == "Starred":
+                starred = True
+        if starred:
+            self.emit(Opcode.BUILD_TUPLE, 0, node)
+            for element in elements:
+                if element.kind == "Starred":
+                    self.expression(element.value)
+                    self.emit(Opcode.TUPLE_EXTEND, 1, element)
+                else:
+                    self.expression(element)
+                    self.emit(Opcode.TUPLE_APPEND, 1, element)
+            return
+        for element in elements:
+            self.expression(element)
+        self.emit(Opcode.BUILD_TUPLE, len(elements), node)
+
+    def expr_Set(self, node: Any) -> None:
+        """Lower a set display; starred members are rejected."""
+        for element in node.elts:
+            if element.kind == "Starred":
+                self.fail(node, "starred set literal")
+                return
+            self.expression(element)
+        self.emit(Opcode.BUILD_SET, len(node.elts), node)
+
+    def expr_Dict(self, node: Any) -> None:
+        """Lower a dict display, using ``MAP_SET``/``MAP_UPDATE`` for ``**``."""
+        keys: list[Any] = node.keys
+        values: list[Any] = node.values
+        simple: bool = True
+        for key in keys:
+            if key is None:
+                simple = False
+        if simple:
+            index: int = 0
+            while index < len(keys):
+                self.expression(keys[index])
+                self.expression(values[index])
+                index = index + 1
+            self.emit(Opcode.BUILD_MAP, len(keys), node)
+            return
+        self.emit(Opcode.BUILD_MAP, 0, node)
+        position: int = 0
+        while position < len(keys):
+            key: Any = keys[position]
+            value: Any = values[position]
+            if key is None:
+                self.expression(value)
+                self.emit(Opcode.MAP_UPDATE, 1, node)
+            else:
+                self.expression(key)
+                self.expression(value)
+                self.emit(Opcode.MAP_SET, 1, node)
+            position = position + 1
+
+    def expr_Starred(self, node: Any) -> None:
+        """A bare ``*value`` has no standalone lowering."""
+        self.fail(node, "starred expression")
+
+    def expr_Lambda(self, node: Any) -> None:
+        """Lambdas are outside the compiled subset."""
+        self.fail(node, "lambda")
+
+    # ------------------------------------------------------------------ calls
+
+    def expr_Call(self, node: Any) -> None:
+        """Lower a call, trying the verification/ADT special forms first."""
+        if self.lower_special_call(node):
+            return
+        self.expression(node.func)
+        parts: Any = self.call_arguments(node)
+        if parts[0] == "simple":
+            self.emit(Opcode.CALL_FUNCTION, parts[1], node)
+        else:
+            self.emit(Opcode.CALL_FUNCTION_EX, parts[1], node)
+
+    def single_argument(self, node: Any, name: str) -> Any:
+        """Return the sole positional argument of a special-form call."""
+        first: Any = None
+        if len(node.args) > 0:
+            first = node.args[0]
+        bad: bool = len(node.args) != 1 or len(node.keywords) > 0
+        if first is not None:
+            if first.kind == "Starred":
+                bad = True
+        if bad:
+            self.fail(node, name + "(...) constructor")
+            return None
+        return first
+
+    def lower_special_call(self, node: Any) -> bool:
+        """Lower verification/ADT constructs; ``True`` when handled."""
+        target: Any = node.func
+        if target.kind == "Attribute" and target.value.kind == "Name":
+            scope_vars: Any = self.current().scope_vars
+            label: Any = None
+            owner: str = target.value.id
+            if owner in scope_vars:
+                label = scope_vars[owner]
+            method: str = target.attr
+            if label is not None:
+                if method == "check" or method == "require":
+                    argument: Any = self.single_argument(node, method)
+                    if argument is None:
+                        return True
+                    self.expression(argument)
+                    required: bool = method == "require"
+                    self.emit(
+                        Opcode.CHECK_INVARIANT,
+                        {"name": label, "raise": required, "invariant": None},
+                        node,
+                    )
+                    return True
+        if target.kind != "Name":
+            return False
+        if target.id == "Some":
+            argument = self.single_argument(node, "Some")
+            if argument is None:
+                return True
+            self.expression(argument)
+            self.emit(Opcode.MAKE_OPTION, True, node)
+            return True
+        if target.id == "Nothing":
+            if len(node.args) > 0 or len(node.keywords) > 0:
+                self.fail(node, "Nothing(...) constructor")
+                return True
+            self.emit(Opcode.MAKE_OPTION, False, node)
+            return True
+        if target.id == "Ok" or target.id == "Err":
+            argument = self.single_argument(node, target.id)
+            if argument is None:
+                return True
+            self.expression(argument)
+            self.emit(Opcode.MAKE_RESULT, target.id == "Ok", node)
+            return True
+        tactic: Any = None
+        if target.id in self.tactics:
+            tactic = self.tactics[target.id]
+        if tactic is not None:
+            self.expression(target)
+            parts: Any = self.call_arguments(node)
+            payload: Any = parts[1]
+            payload["tactic"] = tactic
+            if parts[0] != "simple":
+                payload["ex"] = True
+            self.emit(Opcode.EMIT_TACTIC, payload, node)
+            return True
+        return False
+
+    def call_arguments(self, node: Any) -> Any:
+        """Compile call arguments, choosing the simple or extended form."""
+        positional: list[Any] = node.args
+        keywords: list[Any] = node.keywords
+        starred: bool = False
+        for argument in positional:
+            if argument.kind == "Starred":
+                starred = True
+        unpacked: bool = False
+        for keyword in keywords:
+            if keyword.arg is None:
+                unpacked = True
+        if not starred and not unpacked:
+            for argument in positional:
+                self.expression(argument)
+            for keyword in keywords:
+                self.emit(Opcode.LOAD_CONST, self.const(keyword.arg), keyword)
+                self.expression(keyword.value)
+            return "simple", {"pos": len(positional), "kw": len(keywords)}
+        if starred:
+            self.emit(Opcode.BUILD_TUPLE, 0, node)
+            for argument in positional:
+                if argument.kind == "Starred":
+                    self.expression(argument.value)
+                    self.emit(Opcode.TUPLE_EXTEND, 1, argument)
+                else:
+                    self.expression(argument)
+                    self.emit(Opcode.TUPLE_APPEND, 1, argument)
+        else:
+            for argument in positional:
+                self.expression(argument)
+            self.emit(Opcode.BUILD_TUPLE, len(positional), node)
+        if len(keywords) > 0:
+            self.emit(Opcode.BUILD_MAP, 0, node)
+            for keyword in keywords:
+                if keyword.arg is None:
+                    self.expression(keyword.value)
+                    self.emit(Opcode.MAP_UPDATE, 1, keyword)
+                else:
+                    self.emit(Opcode.LOAD_CONST, self.const(keyword.arg), keyword)
+                    self.expression(keyword.value)
+                    self.emit(Opcode.MAP_SET, 1, keyword)
+            return "extended", {"pos": True, "kw": True, "ex": True}
+        return "extended", {"pos": True, "kw": False, "ex": True}
+
+    # ---------------------------------------------------------------- dispatch
+
+    def statement(self, node: Any) -> None:
+        """Dispatch one statement node to its lowering method."""
+        kind: str = node.kind
+        if kind == "FunctionDef":
+            self.stmt_FunctionDef(node)
+        elif kind == "ClassDef":
+            self.stmt_ClassDef(node)
+        elif kind == "Assign":
+            self.stmt_Assign(node)
+        elif kind == "AnnAssign":
+            self.stmt_AnnAssign(node)
+        elif kind == "AugAssign":
+            self.stmt_AugAssign(node)
+        elif kind == "Return":
+            self.stmt_Return(node)
+        elif kind == "Expr":
+            self.stmt_Expr(node)
+        elif kind == "Pass":
+            self.stmt_Pass(node)
+        elif kind == "Global":
+            self.stmt_Global(node)
+        elif kind == "Nonlocal":
+            self.stmt_Nonlocal(node)
+        elif kind == "Break":
+            self.stmt_Break(node)
+        elif kind == "Continue":
+            self.stmt_Continue(node)
+        elif kind == "If":
+            self.stmt_If(node)
+        elif kind == "While":
+            self.stmt_While(node)
+        elif kind == "For":
+            self.stmt_For(node)
+        elif kind == "With":
+            self.stmt_With(node)
+        elif kind == "Raise":
+            self.stmt_Raise(node)
+        elif kind == "Assert":
+            self.stmt_Assert(node)
+        elif kind == "Import":
+            self.stmt_Import(node)
+        elif kind == "ImportFrom":
+            self.stmt_ImportFrom(node)
+        else:
+            self.fail(node, kind)
+
+    def expression(self, node: Any) -> None:
+        """Dispatch one expression node to its lowering method."""
+        kind: str = node.kind
+        if kind == "Constant":
+            self.expr_Constant(node)
+        elif kind == "Name":
+            self.expr_Name(node)
+        elif kind == "Attribute":
+            self.expr_Attribute(node)
+        elif kind == "Subscript":
+            self.expr_Subscript(node)
+        elif kind == "Slice":
+            self.expr_Slice(node)
+        elif kind == "Call":
+            self.expr_Call(node)
+        elif kind == "BinOp":
+            self.expr_BinOp(node)
+        elif kind == "UnaryOp":
+            self.expr_UnaryOp(node)
+        elif kind == "BoolOp":
+            self.expr_BoolOp(node)
+        elif kind == "Compare":
+            self.expr_Compare(node)
+        elif kind == "IfExp":
+            self.expr_IfExp(node)
+        elif kind == "List":
+            self.expr_List(node)
+        elif kind == "Tuple":
+            self.expr_Tuple(node)
+        elif kind == "Set":
+            self.expr_Set(node)
+        elif kind == "Dict":
+            self.expr_Dict(node)
+        elif kind == "Starred":
+            self.expr_Starred(node)
+        elif kind == "Lambda":
+            self.expr_Lambda(node)
+        else:
+            self.fail(node, kind)
+
+
+class CompileRequest:
+    """The module and path a ``@tactic`` lowering pass needs."""
+
+    module: Any
+    path: str
+
+    def __init__(self, module: Any, path: str) -> None:
+        self.module = module
+        self.path = path
+
+
+def compile_module(module: Any, path: str) -> Any:
+    """Compile ``module`` into a :class:`CompileOutcome`."""
+    compiler: Any = Compiler(path)
+    return compiler.compile(module)
+
+
+@invariant
+def outcome_is_sound(state: State) -> bool:
+    """Every compiled verdict agrees with the outcome it wraps."""
+    payload: Any = state.data
+    if not isinstance(payload, Result):
+        return True
+    if payload.is_err:
+        return isinstance(payload.error, str) and len(payload.error) > 0
+    outcome: Any = payload.value
+    return outcome.sound()
+
+
+@tactic
+def lower(state: State) -> Any:
+    """Lower ``state.data.module`` and return ``Ok(outcome)``/``Err(text)``."""
+    request: Any = state.data
+    outcome: Any = compile_module(request.module, request.path)
+    if outcome.ok():
+        return Ok(outcome)
+    return Err(outcome.describe())

@@ -1,0 +1,14 @@
+line 0
+line 1
+line 2
+bytes = 21
+alpha-beta-gamma
+count = 3
+0: alpha
+1: BETA
+2: gamma
+ada is 36
+has grace = False
+size = 2
+size after delete = 1
+missing = 

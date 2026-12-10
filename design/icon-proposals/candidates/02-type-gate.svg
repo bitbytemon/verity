@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Type gate brackets</title>
+  <path d="M12 0H52A12 12 0 0 1 64 12V52A12 12 0 0 1 52 64H12A12 12 0 0 1 0 52V12A12 12 0 0 1 12 0Z" fill="#071711"/>
+  <path fill="#10B981" d="M26 14H13V50H26V42H21V22H26ZM38 14H51V50H38V42H43V22H38Z"/>
+  <path fill="#10B981" d="M32 24L40 32L32 40L24 32Z"/>
+</svg>

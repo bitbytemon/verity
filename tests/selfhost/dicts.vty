@@ -1,0 +1,156 @@
+"""`dict[str, int]`: the one dict instantiation the native backend lowers."""
+
+QUOTES: dict[str, int] = {}
+
+
+def add(tally: dict[str, int], key: str, amount: int) -> None:
+    """Store `amount` under `key`, adding to what is already there."""
+    if key in tally:
+        tally[key] = tally[key] + amount
+    else:
+        tally[key] = amount
+
+
+def total(tally: dict[str, int]) -> int:
+    """The sum of every value, walked in insertion order."""
+    running: int = 0
+    for key in tally:
+        running = running + tally[key]
+    return running
+
+
+def largest(tally: dict[str, int]) -> int:
+    """The biggest value, or -1 for an empty dict."""
+    best: int = -1
+    for key in tally:
+        if tally[key] > best:
+            best = tally[key]
+    return best
+
+
+def build() -> dict[str, int]:
+    """A dict made inside a call, so a return value is a handle of its own."""
+    fresh: dict[str, int] = {}
+    fresh["one"] = 1
+    fresh["two"] = 2
+    return fresh
+
+
+class Scoreboard:
+    """A dict field, written through the methods that own it."""
+
+    scores: dict[str, int]
+
+    def __init__(self) -> None:
+        self.scores = {}
+
+    def record(self, name: str) -> None:
+        if name in self.scores:
+            self.scores[name] = self.scores[name] + 1
+        else:
+            self.scores[name] = 1
+
+    def count(self) -> int:
+        return len(self.scores)
+
+    def best(self) -> int:
+        return largest(self.scores)
+
+
+add(QUOTES, "ada", 3)
+add(QUOTES, "grace", 5)
+add(QUOTES, "ada", 4)
+print(len(QUOTES))
+print(QUOTES["ada"])
+print(QUOTES["grace"])
+print(total(QUOTES))
+print(largest(QUOTES))
+print("ada" in QUOTES)
+print("alan" in QUOTES)
+print("alan" not in QUOTES)
+print(QUOTES)
+
+empty: dict[str, int] = {}
+print(len(empty))
+print(total(empty))
+print(largest(empty))
+for key in empty:
+    print(key)
+
+squares: dict[str, int] = {}
+index: int = 1
+while index <= 4:
+    squares["n" + str(index)] = index * index
+    index = index + 1
+print(squares)
+print(total(squares))
+for key in squares:
+    print(key + " -> " + str(squares[key]))
+
+copy_of_build: dict[str, int] = build()
+print(copy_of_build)
+print(total(copy_of_build))
+
+board: Scoreboard = Scoreboard()
+board.record("ada")
+board.record("ada")
+board.record("grace")
+print(board.count())
+print(board.best())
+print(board.scores["ada"])
+for name in board.scores:
+    print(name + ": " + str(board.scores[name]))
+
+odd: dict[str, int] = {}
+odd["say \"hi\""] = 7
+print(odd)
+print(odd["say \"hi\""])
+
+# A display is one expression, so it is lowered as one call: the pairs are stored
+# in the order they are written, which is the order Python prints them in.
+PRECEDENCE: dict[str, int] = {
+    "|": 0,
+    "^": 1,
+    "+": 4,
+    "*": 5,
+}
+print(PRECEDENCE)
+print(total(PRECEDENCE))
+print(largest(PRECEDENCE))
+print(PRECEDENCE["*"])
+
+from_display: dict[str, int] = {"one": 1, "two": 2}
+print(from_display)
+print(total(from_display))
+
+
+def constants() -> dict[str, int]:
+    """A dict the def answers from a display, so the call gets a fresh handle."""
+    return {"low": 1, "high": 9}
+
+
+print(constants())
+print(largest(constants()))
+print(total({"one": 1, "two": 2}))
+print({"n" + str(2): 4})
+print({"dup": 1, "dup": 2})
+print({"last": 3,})
+print(len({"only": 5}))
+
+
+class Seeded:
+    """A dict field that starts from a display rather than from `{}`."""
+
+    scores: dict[str, int]
+
+    def __init__(self) -> None:
+        self.scores = {"ada": 3, "grace": 5}
+
+    def best(self) -> int:
+        return largest(self.scores)
+
+
+seeded: Seeded = Seeded()
+print(seeded.scores)
+print(seeded.best())
+

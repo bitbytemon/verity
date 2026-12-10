@@ -1,0 +1,2151 @@
+"""Tokens, lexer, AST nodes and the recursive-descent parser for Verity.
+
+This is the first stage of the self-hosted frontend.  It turns source text into
+the node vocabulary that :mod:`verity.ast` exposes to the Phase 2 compiler, so the
+bootstrap compiler can lower it instruction by instruction.
+
+Every node carries ``kind`` (the CPython class name, which keeps the two
+implementations comparable), ``line`` (1-based ``lineno``) and ``column``
+(0-based ``col_offset``).  Those two positions are the only reason the emitted
+bytecode can match the Phase 2 line/column tables exactly.
+
+The parser reports problems instead of raising, because Verity has no ``try``:
+:func:`parse` always returns a :class:`ParseOutcome` that says whether the
+source was understood.
+"""
+
+from verity.errors import VerityRuntimeError
+
+#: Token kinds produced by :class:`Lexer`.
+NAME: str = "name"
+NUMBER: str = "number"
+STRING: str = "string"
+OP: str = "op"
+NEWLINE: str = "newline"
+INDENT: str = "indent"
+DEDENT: str = "dedent"
+END: str = "end"
+
+#: Multi-character operators, longest first so that the first match wins.
+OPERATORS: tuple[str, ...] = (
+    "**=", "//=", ">>=", "<<=", "...", "==", "!=", "<=", ">=", "->",
+    "**", "//", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+    "@=", "+", "-", "*", "/", "%", "@", "&", "|", "^", "~", "<", ">",
+    "(", ")", "[", "]", "{", "}", ",", ":", ".", ";", "=",
+)
+
+#: Single-character escapes understood inside string literals.
+ESCAPES: tuple[str, ...] = ("n", "t", "r", "\\", "\"", "'", "a", "b", "f", "v")
+#: Decoded value for each entry of :data:`ESCAPES`.
+ESCAPED: tuple[str, ...] = ("\n", "\t", "\r", "\\", "\"", "'", "\a", "\b", "\f", "\v")
+
+#: ASCII characters that can start an identifier; the lexer tests membership
+#: here first and only falls back to :meth:`str.isalpha` for other scripts.
+NAME_STARTS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+#: :data:`NAME_STARTS` plus the digits an identifier may continue with.
+NAME_CHARS: str = NAME_STARTS + "0123456789"
+
+#: Words that cannot be used as plain names by the parser.
+KEYWORDS: tuple[str, ...] = (
+    "def", "class", "if", "elif", "else", "while", "for", "in", "with", "as",
+    "return", "pass", "break", "continue", "import", "from", "raise", "assert",
+    "global", "nonlocal", "and", "or", "not", "is", "lambda", "yield", "await",
+    "async", "try", "except", "finally", "del", "None", "True", "False",
+)
+
+#: Augmented assignment operators, longest first.
+AUGMENTED: tuple[str, ...] = (
+    "**=", "//=", ">>=", "<<=", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+    "^=", "@=",
+)
+
+#: Symbolic comparison operators.
+COMPARISONS: tuple[str, ...] = ("==", "!=", "<=", ">=", "<", ">")
+
+#: Binary operator precedence, loosest first: the value is the operator's rank and
+#: higher ranks bind tighter.  :meth:`Parser.parse_binary` climbs these ranks in one
+#: loop, so the levels of the grammar are spelled out as a mapping instead of a
+#: nested tuple that would have to be scanned level by level.
+PRECEDENCE: dict[str, int] = {
+    "|": 0,
+    "^": 1,
+    "&": 2,
+    "<<": 3,
+    ">>": 3,
+    "+": 4,
+    "-": 4,
+    "*": 5,
+    "/": 5,
+    "//": 5,
+    "%": 5,
+    "@": 5,
+}
+
+#: Tokens that end a comma-separated list without adding an element.
+TERMINATORS: tuple[str, ...] = (")", "]", "}", ":", "=", ";")
+
+
+class Token:
+    """One lexical token: ``kind``/``text``/``value`` and a start position."""
+
+    kind: str
+    text: str
+    value: Any
+    line: int
+    column: int
+
+    def __init__(
+        self, kind: str, text: str, value: Any, line: int, column: int
+    ) -> None:
+        self.kind = kind
+        self.text = text
+        self.value = value
+        self.line = line
+        self.column = column
+
+    def describe(self) -> str:
+        """Human-readable rendering used in parser diagnostics."""
+        if self.kind == END:
+            return "end of file"
+        if self.kind == NEWLINE:
+            return "end of line"
+        if self.kind == INDENT:
+            return "an indent"
+        if self.kind == DEDENT:
+            return "a dedent"
+        if self.kind == STRING:
+            return "a string"
+        return "'" + self.text + "'"
+
+
+class Node:
+    """Base class of every AST node.
+
+    ``line``/``column`` are the node's own position (CPython's ``lineno`` and
+    ``col_offset``).  ``start_line``/``start_column`` track the *leftmost token*
+    the node started at, which is the opening parenthesis when an operand is
+    parenthesised: CPython positions ``(a + b) * c`` at the ``(``, while the
+    parenthesised ``BinOp`` itself stays at ``a``.  Composite nodes take their
+    position from their first operand's start, which keeps the emitted column
+    table identical to the Phase 2 compiler's.
+    """
+
+    kind: str
+    line: int
+    column: int
+    start_line: int
+    start_column: int
+
+    def __init__(self, kind: str, line: int, column: int) -> None:
+        self.kind = kind
+        self.line = line
+        self.column = column
+        self.start_line = line
+        self.start_column = column
+
+    def describe(self) -> str:
+        """Short description for error messages."""
+        return self.kind + " on line " + str(self.line)
+
+
+class Module(Node):
+    """A whole source file: a list of statements."""
+
+    body: list[Any]
+
+    def __init__(self, body: list[Any]) -> None:
+        Node.__init__(self, "Module", 1, 0)
+        self.body = body
+
+
+class ParseOutcome:
+    """Result of :func:`parse`: either a module or a list of messages."""
+
+    module: Any
+    errors: list[Any]
+
+    def __init__(self, module: Any, errors: list[Any]) -> None:
+        self.module = module
+        self.errors = errors
+
+    def ok(self) -> bool:
+        """True when the source was parsed without any diagnostic."""
+        return len(self.errors) == 0
+
+    def describe(self) -> str:
+        """Join every diagnostic into one line."""
+        return "; ".join(self.errors)
+
+    def unwrap(self) -> Any:
+        """Return the module, or raise when parsing failed."""
+        if not self.ok():
+            raise VerityRuntimeError(self.describe(), phase="bootstrap")
+        return self.module
+
+class Param(Node):
+    """One parameter of a function definition.
+
+    ``binding`` uses the same vocabulary as :class:`verity.opcodes.Param`:
+    ``positional_only``, ``positional``, ``var_positional``, ``keyword_only``
+    and ``var_keyword``.  It is not called ``kind`` because :class:`Node`
+    already uses that name for the node type.
+    """
+
+    name: str
+    binding: str
+    annotation: Any
+    default: Any
+
+    def __init__(
+        self,
+        name: str,
+        kind: str,
+        annotation: Any,
+        default: Any,
+        line: int,
+        column: int,
+    ) -> None:
+        Node.__init__(self, "Param", line, column)
+        self.name = name
+        self.binding = kind
+        self.annotation = annotation
+        self.default = default
+
+
+class Alias(Node):
+    """A single ``import name as alias`` entry."""
+
+    name: str
+    asname: Any
+
+    def __init__(self, name: str, asname: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Alias", line, column)
+        self.name = name
+        self.asname = asname
+
+
+class Import(Node):
+    """``import a, b as c``."""
+
+    names: list[Any]
+
+    def __init__(self, names: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "Import", line, column)
+        self.names = names
+
+
+class ImportFrom(Node):
+    """``from module import a, b as c``."""
+
+    module: Any
+    names: list[Any]
+    level: int
+
+    def __init__(
+        self, module: Any, names: list[Any], level: int, line: int, column: int
+    ) -> None:
+        Node.__init__(self, "ImportFrom", line, column)
+        self.module = module
+        self.names = names
+        self.level = level
+
+
+class FunctionDef(Node):
+    """``def name(params) -> returns: body`` with its decorators."""
+
+    name: str
+    decorators: list[Any]
+    params: list[Any]
+    returns: Any
+    body: list[Any]
+
+    def __init__(
+        self,
+        name: str,
+        decorators: list[Any],
+        params: list[Any],
+        returns: Any,
+        body: list[Any],
+        line: int,
+        column: int,
+    ) -> None:
+        Node.__init__(self, "FunctionDef", line, column)
+        self.name = name
+        self.decorators = decorators
+        self.params = params
+        self.returns = returns
+        self.body = body
+
+
+class ClassDef(Node):
+    """``class name(bases): body`` with its decorators."""
+
+    name: str
+    decorators: list[Any]
+    bases: list[Any]
+    body: list[Any]
+
+    def __init__(
+        self,
+        name: str,
+        decorators: list[Any],
+        bases: list[Any],
+        body: list[Any],
+        line: int,
+        column: int,
+    ) -> None:
+        Node.__init__(self, "ClassDef", line, column)
+        self.name = name
+        self.decorators = decorators
+        self.bases = bases
+        self.body = body
+
+class Assign(Node):
+    """``targets = value`` (chained assignments share one value)."""
+
+    targets: list[Any]
+    value: Any
+
+    def __init__(
+        self, targets: list[Any], value: Any, line: int, column: int
+    ) -> None:
+        Node.__init__(self, "Assign", line, column)
+        self.targets = targets
+        self.value = value
+
+
+class AnnAssign(Node):
+    """``target: annotation`` with an optional ``= value``."""
+
+    target: Any
+    annotation: Any
+    value: Any
+
+    def __init__(
+        self, target: Any, annotation: Any, value: Any, line: int, column: int
+    ) -> None:
+        Node.__init__(self, "AnnAssign", line, column)
+        self.target = target
+        self.annotation = annotation
+        self.value = value
+
+
+class AugAssign(Node):
+    """``target += value``; ``op`` is the bare binary operator text."""
+
+    target: Any
+    op: str
+    value: Any
+
+    def __init__(
+        self, target: Any, op: str, value: Any, line: int, column: int
+    ) -> None:
+        Node.__init__(self, "AugAssign", line, column)
+        self.target = target
+        self.op = op
+        self.value = value
+
+
+class Expr(Node):
+    """A bare expression statement (docstrings use this too)."""
+
+    value: Any
+
+    def __init__(self, value: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Expr", line, column)
+        self.value = value
+
+
+class Return(Node):
+    """``return`` with an optional value."""
+
+    value: Any
+
+    def __init__(self, value: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Return", line, column)
+        self.value = value
+
+
+class Pass(Node):
+    """``pass``."""
+
+    def __init__(self, line: int, column: int) -> None:
+        Node.__init__(self, "Pass", line, column)
+
+
+class Break(Node):
+    """``break``."""
+
+    def __init__(self, line: int, column: int) -> None:
+        Node.__init__(self, "Break", line, column)
+
+
+class Continue(Node):
+    """``continue``."""
+
+    def __init__(self, line: int, column: int) -> None:
+        Node.__init__(self, "Continue", line, column)
+
+
+class Global(Node):
+    """``global a, b``."""
+
+    names: list[Any]
+
+    def __init__(self, names: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "Global", line, column)
+        self.names = names
+
+
+class Nonlocal(Node):
+    """``nonlocal a, b``."""
+
+    names: list[Any]
+
+    def __init__(self, names: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "Nonlocal", line, column)
+        self.names = names
+
+
+class If(Node):
+    """``if test: body`` with an optional ``orelse``."""
+
+    test: Any
+    body: list[Any]
+    orelse: list[Any]
+
+    def __init__(
+        self, test: Any, body: list[Any], orelse: list[Any], line: int, column: int
+    ) -> None:
+        Node.__init__(self, "If", line, column)
+        self.test = test
+        self.body = body
+        self.orelse = orelse
+
+
+class While(Node):
+    """``while test: body`` with an optional ``orelse``."""
+
+    test: Any
+    body: list[Any]
+    orelse: list[Any]
+
+    def __init__(
+        self, test: Any, body: list[Any], orelse: list[Any], line: int, column: int
+    ) -> None:
+        Node.__init__(self, "While", line, column)
+        self.test = test
+        self.body = body
+        self.orelse = orelse
+
+
+class For(Node):
+    """``for target in iter: body`` with an optional ``orelse``."""
+
+    target: Any
+    iter: Any
+    body: list[Any]
+    orelse: list[Any]
+
+    def __init__(
+        self,
+        target: Any,
+        iter: Any,
+        body: list[Any],
+        orelse: list[Any],
+        line: int,
+        column: int,
+    ) -> None:
+        Node.__init__(self, "For", line, column)
+        self.target = target
+        self.iter = iter
+        self.body = body
+        self.orelse = orelse
+
+
+class WithItem(Node):
+    """One ``context as target`` entry of a ``with`` statement."""
+
+    context: Any
+    target: Any
+
+    def __init__(self, context: Any, target: Any, line: int, column: int) -> None:
+        Node.__init__(self, "WithItem", line, column)
+        self.context = context
+        self.target = target
+
+
+class With(Node):
+    """``with items: body``."""
+
+    items: list[Any]
+    body: list[Any]
+
+    def __init__(self, items: list[Any], body: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "With", line, column)
+        self.items = items
+        self.body = body
+
+
+class Raise(Node):
+    """``raise exc`` with an optional ``from cause``."""
+
+    exc: Any
+    cause: Any
+
+    def __init__(self, exc: Any, cause: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Raise", line, column)
+        self.exc = exc
+        self.cause = cause
+
+
+class Assert(Node):
+    """``assert test`` with an optional message."""
+
+    test: Any
+    msg: Any
+
+    def __init__(self, test: Any, msg: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Assert", line, column)
+        self.test = test
+        self.msg = msg
+
+class Name(Node):
+    """A variable reference."""
+
+    id: str
+
+    def __init__(self, id: str, line: int, column: int) -> None:
+        Node.__init__(self, "Name", line, column)
+        self.id = id
+
+
+class Constant(Node):
+    """A literal value: number, string, boolean, ``None`` or ``...``."""
+
+    value: Any
+
+    def __init__(self, value: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Constant", line, column)
+        self.value = value
+
+
+class Attribute(Node):
+    """``value.attr``."""
+
+    value: Any
+    attr: str
+
+    def __init__(self, value: Any, attr: str, line: int, column: int) -> None:
+        Node.__init__(self, "Attribute", line, column)
+        self.value = value
+        self.attr = attr
+
+
+class Subscript(Node):
+    """``value[index]``."""
+
+    value: Any
+    index: Any
+
+    def __init__(self, value: Any, index: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Subscript", line, column)
+        self.value = value
+        self.index = index
+
+
+class Slice(Node):
+    """``lower:upper:step`` inside a subscript."""
+
+    lower: Any
+    upper: Any
+    step: Any
+
+    def __init__(self, lower: Any, upper: Any, step: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Slice", line, column)
+        self.lower = lower
+        self.upper = upper
+        self.step = step
+
+
+class Keyword(Node):
+    """A ``name=value`` argument; ``arg`` is ``None`` for ``**value``."""
+
+    arg: Any
+    value: Any
+
+    def __init__(self, arg: Any, value: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Keyword", line, column)
+        self.arg = arg
+        self.value = value
+
+
+class Call(Node):
+    """``func(args, keywords)``."""
+
+    func: Any
+    args: list[Any]
+    keywords: list[Any]
+
+    def __init__(
+        self, func: Any, args: list[Any], keywords: list[Any], line: int, column: int
+    ) -> None:
+        Node.__init__(self, "Call", line, column)
+        self.func = func
+        self.args = args
+        self.keywords = keywords
+
+
+class Starred(Node):
+    """``*value`` inside a call, literal or assignment target."""
+
+    value: Any
+
+    def __init__(self, value: Any, line: int, column: int) -> None:
+        Node.__init__(self, "Starred", line, column)
+        self.value = value
+
+
+class BinOp(Node):
+    """A binary operation; ``op`` is the operator text."""
+
+    left: Any
+    op: str
+    right: Any
+
+    def __init__(self, left: Any, op: str, right: Any, line: int, column: int) -> None:
+        Node.__init__(self, "BinOp", line, column)
+        self.left = left
+        self.op = op
+        self.right = right
+
+
+class UnaryOp(Node):
+    """A prefix operation: ``-x``, ``+x``, ``~x`` or ``not x``."""
+
+    op: str
+    operand: Any
+
+    def __init__(self, op: str, operand: Any, line: int, column: int) -> None:
+        Node.__init__(self, "UnaryOp", line, column)
+        self.op = op
+        self.operand = operand
+
+
+class BoolOp(Node):
+    """``and``/``or`` over two or more values."""
+
+    op: str
+    values: list[Any]
+
+    def __init__(self, op: str, values: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "BoolOp", line, column)
+        self.op = op
+        self.values = values
+
+
+class Compare(Node):
+    """A chained comparison: ``ops`` and ``comparators`` run in parallel."""
+
+    left: Any
+    ops: list[Any]
+    comparators: list[Any]
+
+    def __init__(
+        self, left: Any, ops: list[Any], comparators: list[Any], line: int, column: int
+    ) -> None:
+        Node.__init__(self, "Compare", line, column)
+        self.left = left
+        self.ops = ops
+        self.comparators = comparators
+
+
+class IfExp(Node):
+    """``body if test else orelse``."""
+
+    test: Any
+    body: Any
+    orelse: Any
+
+    def __init__(self, test: Any, body: Any, orelse: Any, line: int, column: int) -> None:
+        Node.__init__(self, "IfExp", line, column)
+        self.test = test
+        self.body = body
+        self.orelse = orelse
+
+
+class Lambda(Node):
+    """``lambda params: body``."""
+
+    params: list[Any]
+    body: Any
+
+    def __init__(
+        self, params: list[Any], body: Any, line: int, column: int
+    ) -> None:
+        Node.__init__(self, "Lambda", line, column)
+        self.params = params
+        self.body = body
+
+
+class List(Node):
+    """A list display ``[a, b]``."""
+
+    elts: list[Any]
+
+    def __init__(self, elts: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "List", line, column)
+        self.elts = elts
+
+
+class Tuple(Node):
+    """A tuple display ``(a, b)`` or a bare ``a, b``."""
+
+    elts: list[Any]
+
+    def __init__(self, elts: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "Tuple", line, column)
+        self.elts = elts
+
+
+class Set(Node):
+    """A set display ``{a, b}``."""
+
+    elts: list[Any]
+
+    def __init__(self, elts: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "Set", line, column)
+        self.elts = elts
+
+
+class Dict(Node):
+    """A dict display; ``keys`` holds ``None`` for ``**value`` entries."""
+
+    keys: list[Any]
+    values: list[Any]
+
+    def __init__(self, keys: list[Any], values: list[Any], line: int, column: int) -> None:
+        Node.__init__(self, "Dict", line, column)
+        self.keys = keys
+        self.values = values
+
+class Lexer:
+    """Turn source text into the token stream the parser consumes.
+
+    The lexer never raises: problems such as unterminated strings or bad
+    indentation are recorded in :attr:`Lexer.errors` and stop tokenization.
+    """
+
+    source: str
+    path: str
+    length: int
+    index: int
+    line: int
+    column: int
+    indents: list[Any]
+    tokens: list[Any]
+    errors: list[Any]
+    depth: int
+    pending_indent: bool
+    broken: bool
+    operator_starts: dict[str, list[Any]]
+
+    def __init__(self, source: str, path: str) -> None:
+        self.source = source.replace("\r\n", "\n").replace("\r", "\n")
+        self.path = path
+        self.length = len(self.source)
+        self.index = 0
+        self.line = 1
+        self.column = 0
+        self.indents = [0]
+        self.tokens = []
+        self.errors = []
+        self.depth = 0
+        self.pending_indent = True
+        self.broken = False
+        starts: dict[str, list[Any]] = {}
+        for candidate in OPERATORS:
+            first: str = candidate[0]
+            if first in starts:
+                starts[first].append(candidate)
+            else:
+                starts[first] = [candidate]
+        self.operator_starts = starts
+
+    # ------------------------------------------------------------- inspection
+
+    def at(self, offset: int) -> str:
+        """Return the character ``offset`` past the cursor, or ``''``."""
+        position: int = self.index + offset
+        if position < 0 or position >= self.length:
+            return ""
+        return self.source[position]
+
+    def matches(self, text: str) -> bool:
+        """True when the input at the cursor starts with ``text``."""
+        end: int = self.index + len(text)
+        return self.source[self.index:end] == text
+
+    def last_kind(self) -> str:
+        """Kind of the most recently emitted token, or ``''``."""
+        if len(self.tokens) == 0:
+            return ""
+        return self.tokens[len(self.tokens) - 1].kind
+
+    def emit(self, kind: str, text: str, value: Any, line: int, column: int) -> None:
+        """Append one token."""
+        self.tokens.append(Token(kind, text, value, line, column))
+
+    def fail(self, message: str, line: int) -> None:
+        """Record a diagnostic and stop the lexer."""
+        self.broken = True
+        self.errors.append(self.path + ":" + str(line) + ": " + message)
+
+    def is_name_start(self, ch: str) -> bool:
+        """True when ``ch`` can start an identifier."""
+        if ch in NAME_STARTS:
+            return True
+        return ch.isalpha()
+
+    def is_name_char(self, ch: str) -> bool:
+        """True when ``ch`` can continue an identifier."""
+        if ch in NAME_CHARS:
+            return True
+        return ch.isalnum()
+
+    # ------------------------------------------------------------ entry point
+
+    def tokenize(self) -> list[Any]:
+        """Tokenize the whole source, always ending with an ``end`` token."""
+        while not self.broken and self.index < self.length:
+            if self.pending_indent:
+                self.pending_indent = False
+                if not self.start_line():
+                    break
+                continue
+            ch: str = self.source[self.index]
+            if ch == " " or ch == "\t":
+                self.skip_spaces()
+            elif ch == "\n":
+                self.read_newline()
+            elif ch in NAME_STARTS:
+                if ch == "f" and (self.at(1) == "\"" or self.at(1) == "'"):
+                    self.fail("f-strings are not supported", self.line)
+                else:
+                    self.read_name()
+            elif ch == "#":
+                self.skip_comment()
+            elif ch == "\"" or ch == "'":
+                self.read_string()
+            elif ch.isdigit():
+                self.read_number()
+            elif ch == "." and self.at(1).isdigit():
+                self.read_number()
+            elif ch == "\\":
+                if self.at(1) != "\n":
+                    self.fail("unexpected character '\\'", self.line)
+                    break
+                self.index = self.index + 2
+                self.line = self.line + 1
+                self.column = 0
+                self.skip_spaces()
+            elif self.is_name_start(ch):
+                self.read_name()
+            else:
+                self.read_operator()
+        if self.broken:
+            return self.tokens
+        self.finish()
+        return self.tokens
+
+    def finish(self) -> None:
+        """Emit the trailing newline, dedents and the end marker."""
+        if self.depth > 0:
+            self.fail("unexpected end of file inside a bracket", self.line)
+            return
+        last: str = self.last_kind()
+        if len(self.tokens) > 0:
+            if last != NEWLINE and last != INDENT and last != DEDENT:
+                self.emit(NEWLINE, "", None, self.line, self.column)
+        while len(self.indents) > 1:
+            self.indents.pop()
+            self.emit(DEDENT, "", None, self.line, self.column)
+        self.emit(END, "", None, self.line, self.column)
+
+    # ------------------------------------------------------------- line starts
+
+    def start_line(self) -> bool:
+        """Consume indentation and emit ``indent``/``dedent`` tokens."""
+        source: str = self.source
+        length: int = self.length
+        index: int = self.index
+        column: int = self.column
+        width: int = 0
+        while index < length:
+            ch: str = source[index]
+            if ch == "\t":
+                width = width + (8 - (width % 8))
+            elif ch == " ":
+                width = width + 1
+            else:
+                break
+            index = index + 1
+            column = column + 1
+        self.index = index
+        self.column = column
+        if index >= length:
+            return True
+        ch: str = source[index]
+        if ch == "#":
+            self.skip_comment()
+            index = self.index
+            if index >= length:
+                return True
+            ch = source[index]
+        if ch == "\n":
+            self.index = index + 1
+            self.line = self.line + 1
+            self.column = 0
+            self.pending_indent = True
+            return True
+        indents: list[Any] = self.indents
+        current: int = indents[len(indents) - 1]
+        if width > current:
+            indents.append(width)
+            self.emit(INDENT, "", None, self.line, self.column)
+            return True
+        while width < indents[len(indents) - 1]:
+            indents.pop()
+            self.emit(DEDENT, "", None, self.line, self.column)
+        if width != indents[len(indents) - 1]:
+            self.fail("unindent does not match any outer indentation level", self.line)
+            return False
+        return True
+
+    def read_newline(self) -> None:
+        """Consume a line break, emitting ``newline`` outside brackets."""
+        self.index = self.index + 1
+        if self.depth == 0:
+            if self.last_kind() != NEWLINE:
+                self.emit(NEWLINE, "", None, self.line, self.column)
+            self.pending_indent = True
+        self.line = self.line + 1
+        self.column = 0
+
+    def skip_comment(self) -> None:
+        """Skip from ``#`` to (but not including) the line break."""
+        source: str = self.source
+        length: int = self.length
+        index: int = self.index
+        start: int = index
+        while index < length and source[index] != "\n":
+            index = index + 1
+        self.column = self.column + (index - start)
+        self.index = index
+
+    def skip_spaces(self) -> None:
+        """Skip blanks that are not indentation."""
+        source: str = self.source
+        length: int = self.length
+        index: int = self.index
+        start: int = index
+        while index < length:
+            ch: str = source[index]
+            if ch != " " and ch != "\t":
+                break
+            index = index + 1
+        self.column = self.column + (index - start)
+        self.index = index
+
+    # ---------------------------------------------------------------- literals
+
+    def read_string(self) -> None:
+        """Read a single- or triple-quoted string literal."""
+        start_line: int = self.line
+        start_column: int = self.column
+        source: str = self.source
+        length: int = self.length
+        index: int = self.index
+        quote: str = source[index]
+        triple: bool = False
+        if index + 2 < length:
+            if source[index + 1] == quote and source[index + 2] == quote:
+                triple = True
+        width: int = 1
+        if triple:
+            width = 3
+        index = index + width
+        self.index = index
+        self.column = self.column + width
+        parts: list[Any] = []
+        closed: bool = False
+        while index < length:
+            ch: str = source[index]
+            if ch == "\\":
+                self.index = index
+                escaped: str = self.escape()
+                if self.broken:
+                    return
+                parts.append(escaped)
+                index = self.index
+                continue
+            if ch == quote:
+                if not triple:
+                    index = index + 1
+                    self.index = index
+                    self.column = self.column + 1
+                    closed = True
+                    break
+                if index + 2 < length:
+                    if source[index + 1] == quote and source[index + 2] == quote:
+                        index = index + 3
+                        self.index = index
+                        self.column = self.column + 3
+                        closed = True
+                        break
+            elif ch == "\n":
+                if not triple:
+                    self.fail("unterminated string literal", start_line)
+                    return
+                parts.append("\n")
+                index = index + 1
+                self.index = index
+                self.line = self.line + 1
+                self.column = 0
+                continue
+            parts.append(ch)
+            index = index + 1
+            self.index = index
+            self.column = self.column + 1
+        if not closed:
+            self.fail("unterminated string literal", start_line)
+            return
+        self.emit(STRING, "", "".join(parts), start_line, start_column)
+
+    def escape(self) -> str:
+        """Decode one backslash escape; returns ``''`` and fails when unknown."""
+        index: int = self.index + 1
+        self.index = index
+        self.column = self.column + 1
+        if index >= self.length:
+            self.fail("unterminated escape sequence", self.line)
+            return ""
+        ch: str = self.source[index]
+        if ch in ESCAPES:
+            self.index = index + 1
+            self.column = self.column + 1
+            return ESCAPED[ESCAPES.index(ch)]
+        self.fail("unsupported escape sequence \\" + ch, self.line)
+        return ""
+
+    # ---------------------------------------------------------------- numbers
+
+    def is_hex(self, ch: str) -> bool:
+        """True for a hexadecimal digit."""
+        if ch.isdigit():
+            return True
+        return (ch >= "a" and ch <= "f") or (ch >= "A" and ch <= "F")
+
+    def read_digits(self, hex_digits: bool) -> int:
+        """Consume digits (and underscores), returning how many digits were seen."""
+        source: str = self.source
+        length: int = self.length
+        index: int = self.index
+        column: int = self.column
+        count: int = 0
+        while index < length:
+            ch: str = source[index]
+            if ch == "_":
+                index = index + 1
+                column = column + 1
+                continue
+            if hex_digits:
+                if not self.is_hex(ch):
+                    break
+            elif not ch.isdigit():
+                break
+            count = count + 1
+            index = index + 1
+            column = column + 1
+        self.index = index
+        self.column = column
+        return count
+
+    def read_base(self, base: int, label: str, start_line: int, start_column: int, start: int) -> None:
+        """Read a prefixed integer literal such as ``0x1F``, ``0o17`` or ``0b101``."""
+        self.index = self.index + 2
+        self.column = self.column + 2
+        digits: int = self.read_digits(base == 16)
+        if digits == 0:
+            self.fail("invalid " + label + " literal", start_line)
+            return
+        text: str = self.source[start:self.index]
+        self.emit(NUMBER, text, int(text.replace("_", ""), base), start_line, start_column)
+
+    def read_number(self) -> None:
+        """Read an integer, float or imaginary literal, including base prefixes."""
+        start_line: int = self.line
+        start_column: int = self.column
+        start: int = self.index
+        if self.at(0) == "0":
+            marker: str = self.at(1)
+            if marker == "x" or marker == "X":
+                self.read_base(16, "hexadecimal", start_line, start_column, start)
+                return
+            if marker == "o" or marker == "O":
+                self.read_base(8, "octal", start_line, start_column, start)
+                return
+            if marker == "b" or marker == "B":
+                self.read_base(2, "binary", start_line, start_column, start)
+                return
+        is_float: bool = False
+        if self.at(0) == ".":
+            is_float = True
+            self.index = self.index + 1
+            self.column = self.column + 1
+        self.read_digits(False)
+        if self.at(0) == ".":
+            if self.at(1).isdigit() or not self.is_name_char(self.at(1)):
+                is_float = True
+                self.index = self.index + 1
+                self.column = self.column + 1
+                self.read_digits(False)
+        if self.at(0) == "e" or self.at(0) == "E":
+            offset: int = 1
+            if self.at(1) == "+" or self.at(1) == "-":
+                offset = 2
+            if self.at(offset).isdigit():
+                is_float = True
+                self.index = self.index + offset
+                self.column = self.column + offset
+                self.read_digits(False)
+        body: str = self.source[start:self.index]
+        clean: str = body.replace("_", "")
+        if self.at(0) == "j" or self.at(0) == "J":
+            self.index = self.index + 1
+            self.column = self.column + 1
+            # ``imaginary * 1j`` builds the value without the ``complex``
+            # builtin, which is outside the verifiable subset.
+            self.emit(
+                NUMBER,
+                self.source[start:self.index],
+                float(clean) * 1j,
+                start_line,
+                start_column,
+            )
+            return
+        if is_float:
+            self.emit(NUMBER, body, float(clean), start_line, start_column)
+        else:
+            self.emit(NUMBER, body, int(clean), start_line, start_column)
+
+    # ------------------------------------------------------------------- names
+
+    def read_name(self) -> None:
+        """Read an identifier."""
+        start_line: int = self.line
+        start_column: int = self.column
+        start: int = self.index
+        source: str = self.source
+        length: int = self.length
+        index: int = start
+        while index < length:
+            ch: str = source[index]
+            if ch in NAME_CHARS:
+                index = index + 1
+            elif ch.isalnum():
+                index = index + 1
+            else:
+                break
+        self.index = index
+        self.column = start_column + (index - start)
+        text: str = source[start:index]
+        self.emit(NAME, text, text, start_line, start_column)
+
+    # -------------------------------------------------------------- operators
+
+    def read_operator(self) -> None:
+        """Read the longest operator that matches at the cursor."""
+        ch: str = self.at(0)
+        if ch in self.operator_starts:
+            candidates: list[Any] = self.operator_starts[ch]
+        else:
+            self.fail("unexpected character '" + ch + "'", self.line)
+            return
+        for candidate in candidates:
+            width: int = len(candidate)
+            if width > 1 and not self.matches(candidate):
+                continue
+            start_column: int = self.column
+            self.index = self.index + width
+            self.column = self.column + width
+            self.emit(OP, candidate, candidate, self.line, start_column)
+            if candidate == "(" or candidate == "[" or candidate == "{":
+                self.depth = self.depth + 1
+            elif candidate == ")" or candidate == "]" or candidate == "}":
+                self.depth = self.depth - 1
+            return
+        self.fail("unexpected character '" + ch + "'", self.line)
+
+class Parser:
+    """Recursive-descent parser over the tokens :class:`Lexer` produced.
+
+    Like the lexer it never raises: the first problem is recorded in
+    :attr:`Parser.errors` and every loop stops, so a broken file yields a
+    :class:`ParseOutcome` with a diagnostic instead of an exception.
+    """
+
+    tokens: list[Any]
+    index: int
+    path: str
+    errors: list[Any]
+    broken: bool
+    count: int
+    token: Any
+
+    def __init__(self, tokens: list[Any], path: str) -> None:
+        self.tokens = tokens
+        self.index = 0
+        self.path = path
+        self.errors = []
+        self.broken = False
+        self.count = len(tokens)
+        if self.count > 0:
+            self.token = tokens[0]
+        else:
+            self.token = Token(END, "", None, 1, 0)
+
+    # ------------------------------------------------------------ token access
+
+    def peek(self, offset: int = 0) -> Any:
+        """Return the token ``offset`` ahead, clamped to the last one."""
+        if offset == 0:
+            return self.token
+        last: int = self.count - 1
+        if last < 0:
+            return Token(END, "", None, 1, 0)
+        position: int = self.index + offset
+        if position > last:
+            position = last
+        return self.tokens[position]
+
+    def kind(self) -> str:
+        """Kind of the current token."""
+        return self.token.kind
+
+    def text(self) -> str:
+        """Text of the current token."""
+        return self.token.text
+
+    def at(self, text: str) -> bool:
+        """True when the current token is the symbol or word ``text``."""
+        token: Any = self.token
+        kind: str = token.kind
+        if kind == OP or kind == NAME:
+            return token.text == text
+        return False
+
+    def ahead(self, text: str) -> bool:
+        """True when the token after the current one is ``text``."""
+        token: Any = self.peek(1)
+        if token.kind == OP or token.kind == NAME:
+            return token.text == text
+        return False
+
+    def advance(self) -> Any:
+        """Consume and return the current token."""
+        token: Any = self.token
+        index: int = self.index
+        if index < self.count - 1:
+            index = index + 1
+            self.index = index
+            self.token = self.tokens[index]
+        return token
+
+    def accept(self, text: str) -> bool:
+        """Consume the current token when it is ``text``."""
+        if self.at(text):
+            self.advance()
+            return True
+        return False
+
+    def expect(self, text: str) -> Any:
+        """Consume ``text``, or record a diagnostic and return the cursor."""
+        if self.at(text):
+            return self.advance()
+        token: Any = self.token
+        self.fail("expected '" + text + "' but found " + token.describe(), token)
+        return token
+
+    def expect_name(self) -> Any:
+        """Consume a name token and return it, or record a diagnostic."""
+        token: Any = self.token
+        if token.kind == NAME:
+            self.advance()
+            return token
+        self.fail("expected a name but found " + token.describe(), token)
+        return Token(NAME, "", "", token.line, token.column)
+
+    def fail(self, message: str, token: Any) -> None:
+        """Record a diagnostic and stop parsing."""
+        self.broken = True
+        self.errors.append(self.path + ":" + str(token.line) + ": " + message)
+
+    def skip_newlines(self) -> None:
+        """Consume every blank line marker at the cursor."""
+        while self.token.kind == NEWLINE:
+            self.advance()
+
+    def at_line_end(self) -> bool:
+        """True when nothing but a line break can follow."""
+        kind: str = self.token.kind
+        return kind == NEWLINE or kind == END
+
+    # ----------------------------------------------------------------- module
+
+    def parse_module(self) -> Any:
+        """Parse the whole token list into a :class:`Module`."""
+        body: list[Any] = []
+        while not self.broken:
+            self.skip_newlines()
+            token: Any = self.token
+            kind: str = token.kind
+            if kind == END:
+                break
+            if kind == DEDENT:
+                self.advance()
+                continue
+            self.parse_entries(body)
+        return Module(body)
+
+    def parse_entries(self, body: list[Any]) -> None:
+        """Parse statements up to the end of the line, honouring ``';'``."""
+        while not self.broken:
+            statement: Any = self.parse_statement()
+            if self.broken:
+                return
+            body.append(statement)
+            token: Any = self.token
+            if token.kind != OP or token.text != ";":
+                return
+            self.advance()
+            if self.at_line_end():
+                return
+
+    def parse_block(self) -> list[Any]:
+        """Parse ``':'`` and the indented (or inline) suite after it."""
+        body: list[Any] = []
+        self.expect(":")
+        if self.broken:
+            return body
+        token: Any = self.token
+        if token.kind == NEWLINE:
+            self.advance()
+            token = self.token
+            if token.kind != INDENT:
+                self.fail(
+                    "expected an indented block but found " + token.describe(), token
+                )
+                return body
+            self.advance()
+            while not self.broken:
+                self.skip_newlines()
+                token = self.token
+                kind: str = token.kind
+                if kind == DEDENT:
+                    self.advance()
+                    break
+                if kind == END:
+                    self.fail("unexpected end of file inside a block", token)
+                    break
+                self.parse_entries(body)
+            return body
+        self.parse_entries(body)
+        return body
+
+    # ------------------------------------------------------------- statements
+
+    def parse_statement(self) -> Any:
+        """Parse one statement, including decorators."""
+        token: Any = self.token
+        if token.kind == OP and token.text == "@":
+            return self.parse_decorated()
+        if token.kind == NAME:
+            word: str = token.text
+            if word == "def":
+                return self.parse_function_def([])
+            if word == "class":
+                return self.parse_class_def([])
+            if word == "if":
+                return self.parse_if()
+            if word == "while":
+                return self.parse_while()
+            if word == "for":
+                return self.parse_for()
+            if word == "with":
+                return self.parse_with()
+            if word == "return":
+                return self.parse_return()
+            if word == "pass":
+                self.advance()
+                return Pass(token.line, token.column)
+            if word == "break":
+                self.advance()
+                return Break(token.line, token.column)
+            if word == "continue":
+                self.advance()
+                return Continue(token.line, token.column)
+            if word == "global" or word == "nonlocal":
+                return self.parse_declaration(word)
+            if word == "raise":
+                return self.parse_raise()
+            if word == "assert":
+                return self.parse_assert()
+            if word == "import":
+                return self.parse_import()
+            if word == "from":
+                return self.parse_import_from()
+            if word == "elif" or word == "else":
+                self.fail("'" + word + "' without a matching 'if'", token)
+                return Pass(token.line, token.column)
+            if word == "try" or word == "except" or word == "finally":
+                self.fail("'" + word + "' is not supported", token)
+                return Pass(token.line, token.column)
+            if word == "async" or word == "await" or word == "yield":
+                self.fail("'" + word + "' is not supported", token)
+                return Pass(token.line, token.column)
+            if word == "del":
+                self.fail("'del' is not supported", token)
+                return Pass(token.line, token.column)
+        return self.parse_expression_statement()
+
+    def parse_decorated(self) -> Any:
+        """Parse ``@decorator`` lines followed by a function or class."""
+        decorators: list[Any] = []
+        token: Any = self.token
+        while not self.broken and token.kind == OP and token.text == "@":
+            self.advance()
+            decorators.append(self.parse_postfix())
+            if self.token.kind == NEWLINE:
+                self.advance()
+            self.skip_newlines()
+            token = self.token
+        if self.broken:
+            return Pass(1, 0)
+        token = self.token
+        if token.kind == NAME and token.text == "def":
+            return self.parse_function_def(decorators)
+        if token.kind == NAME and token.text == "class":
+            return self.parse_class_def(decorators)
+        self.fail(
+            "expected 'def' or 'class' after a decorator but found " + token.describe(),
+            token,
+        )
+        return Pass(token.line, token.column)
+
+    def parse_expression_statement(self) -> Any:
+        """Parse an expression statement, assignment, annotation or aug-assign."""
+        start: Any = self.token
+        target: Any = self.parse_item_list()
+        if self.broken:
+            return Expr(target, start.line, start.column)
+        operator: str = self.match_augmented()
+        if operator != "":
+            value: Any = self.parse_item_list()
+            return AugAssign(target, operator, value, start.line, start.column)
+        if self.accept(":"):
+            annotation: Any = self.parse_expression()
+            value2: Any = None
+            if self.accept("="):
+                value2 = self.parse_item_list()
+            return AnnAssign(target, annotation, value2, start.line, start.column)
+        if self.at("="):
+            targets: list[Any] = [target]
+            value3: Any = None
+            while not self.broken and self.accept("="):
+                candidate: Any = self.parse_item_list()
+                if self.broken:
+                    break
+                if self.at("="):
+                    targets.append(candidate)
+                    continue
+                value3 = candidate
+                break
+            if value3 is None:
+                value3 = Constant(None, start.line, start.column)
+            return Assign(targets, value3, start.line, start.column)
+        return Expr(target, start.line, start.column)
+
+    def match_augmented(self) -> str:
+        """Consume an augmented assignment operator, returning its base text."""
+        token: Any = self.token
+        if token.kind != OP:
+            return ""
+        text: str = token.text
+        if text in AUGMENTED:
+            self.advance()
+            return text[: len(text) - 1]
+        return ""
+
+    def parse_return(self) -> Any:
+        """Parse ``return`` with an optional value."""
+        token: Any = self.advance()
+        value: Any = None
+        if not self.at_line_end() and not self.at(";"):
+            value = self.parse_item_list()
+        return Return(value, token.line, token.column)
+
+    def parse_declaration(self, word: str) -> Any:
+        """Parse ``global a, b`` or ``nonlocal a, b``."""
+        token: Any = self.advance()
+        names: list[Any] = []
+        while not self.broken:
+            names.append(self.expect_name().text)
+            if not self.accept(","):
+                break
+        if word == "global":
+            return Global(names, token.line, token.column)
+        return Nonlocal(names, token.line, token.column)
+
+    def parse_raise(self) -> Any:
+        """Parse ``raise exc [from cause]``."""
+        token: Any = self.advance()
+        exc: Any = None
+        cause: Any = None
+        if not self.at_line_end():
+            exc = self.parse_expression()
+            if self.accept("from"):
+                cause = self.parse_expression()
+        return Raise(exc, cause, token.line, token.column)
+
+    def parse_assert(self) -> Any:
+        """Parse ``assert test [, message]``."""
+        token: Any = self.advance()
+        test: Any = self.parse_expression()
+        msg: Any = None
+        if self.accept(","):
+            msg = self.parse_expression()
+        return Assert(test, msg, token.line, token.column)
+
+    def parse_dotted_name(self) -> str:
+        """Parse ``a.b.c`` and return the dotted text."""
+        token: Any = self.expect_name()
+        name: str = token.text
+        while not self.broken and self.at("."):
+            self.advance()
+            name = name + "." + self.expect_name().text
+        return name
+
+    def parse_alias(self) -> Any:
+        """Parse ``module [as alias]``."""
+        token: Any = self.expect_name()
+        name: str = token.text
+        while not self.broken and self.at("."):
+            self.advance()
+            name = name + "." + self.expect_name().text
+        asname: Any = None
+        if self.accept("as"):
+            asname = self.expect_name().text
+        return Alias(name, asname, token.line, token.column)
+
+    def parse_import(self) -> Any:
+        """Parse ``import a, b as c``."""
+        token: Any = self.advance()
+        names: list[Any] = [self.parse_alias()]
+        while not self.broken and self.accept(","):
+            if self.at_line_end():
+                break
+            names.append(self.parse_alias())
+        return Import(names, token.line, token.column)
+
+    def parse_import_from(self) -> Any:
+        """Parse ``from module import a, b as c``."""
+        token: Any = self.advance()
+        level: int = 0
+        while self.at("."):
+            self.advance()
+            level = level + 1
+        module: Any = None
+        if not self.at("import"):
+            module = self.parse_dotted_name()
+        self.expect("import")
+        names: list[Any] = []
+        if self.at("*"):
+            star: Any = self.advance()
+            names.append(Alias("*", None, star.line, star.column))
+        elif self.at("("):
+            self.advance()
+            while not self.broken and not self.at(")"):
+                names.append(self.parse_alias())
+                if not self.accept(","):
+                    break
+            self.expect(")")
+        else:
+            names.append(self.parse_alias())
+            while not self.broken and self.accept(","):
+                if self.at_line_end():
+                    break
+                names.append(self.parse_alias())
+        return ImportFrom(module, names, level, token.line, token.column)
+
+    # ----------------------------------------------------- compound statements
+
+    def parse_if(self) -> Any:
+        """Parse ``if``/``elif``/``else`` chains."""
+        token: Any = self.advance()
+        return self.parse_if_clause(token)
+
+    def parse_if_clause(self, token: Any) -> Any:
+        """Parse one ``if`` or ``elif`` clause and any trailing clauses."""
+        test: Any = self.parse_expression()
+        body: list[Any] = self.parse_block()
+        orelse: list[Any] = []
+        if not self.broken and self.at("elif"):
+            header: Any = self.advance()
+            orelse.append(self.parse_if_clause(header))
+        elif not self.broken and self.at("else"):
+            self.advance()
+            orelse = self.parse_block()
+        return If(test, body, orelse, token.line, token.column)
+
+    def parse_while(self) -> Any:
+        """Parse ``while test:`` with an optional ``else`` block."""
+        token: Any = self.advance()
+        test: Any = self.parse_expression()
+        body: list[Any] = self.parse_block()
+        orelse: list[Any] = []
+        if not self.broken and self.at("else"):
+            self.advance()
+            orelse = self.parse_block()
+        return While(test, body, orelse, token.line, token.column)
+
+    def parse_for(self) -> Any:
+        """Parse ``for target in iterable:`` with an optional ``else`` block."""
+        token: Any = self.advance()
+        target: Any = self.parse_target()
+        self.expect("in")
+        iterable: Any = self.parse_item_list()
+        body: list[Any] = self.parse_block()
+        orelse: list[Any] = []
+        if not self.broken and self.at("else"):
+            self.advance()
+            orelse = self.parse_block()
+        return For(target, iterable, body, orelse, token.line, token.column)
+
+    def parse_with(self) -> Any:
+        """Parse ``with item [as target], ...:``."""
+        token: Any = self.advance()
+        items: list[Any] = []
+        while not self.broken:
+            context: Any = self.parse_expression()
+            if self.broken:
+                break
+            target: Any = None
+            if self.accept("as"):
+                target = self.parse_expression()
+            items.append(WithItem(context, target, context.line, context.column))
+            if not self.accept(","):
+                break
+        body: list[Any] = self.parse_block()
+        return With(items, body, token.line, token.column)
+
+    def parse_function_def(self, decorators: list[Any]) -> Any:
+        """Parse ``def name(params) -> type:``."""
+        token: Any = self.advance()
+        name: Any = self.expect_name()
+        self.expect("(")
+        params: list[Any] = self.parse_params(")")
+        self.expect(")")
+        returns: Any = None
+        if not self.broken and self.at("->"):
+            self.advance()
+            returns = self.parse_expression()
+        body: list[Any] = self.parse_block()
+        return FunctionDef(
+            name.text, decorators, params, returns, body, token.line, token.column
+        )
+
+    def parse_class_def(self, decorators: list[Any]) -> Any:
+        """Parse ``class Name(bases):``."""
+        token: Any = self.advance()
+        name: Any = self.expect_name()
+        bases: list[Any] = []
+        if not self.broken and self.accept("("):
+            while not self.broken and not self.at(")"):
+                bases.append(self.parse_expression())
+                if not self.accept(","):
+                    break
+            self.expect(")")
+        body: list[Any] = self.parse_block()
+        return ClassDef(name.text, decorators, bases, body, token.line, token.column)
+
+    def parse_params(self, stop: str) -> list[Any]:
+        """Parse a parameter list up to (but not including) ``stop``."""
+        params: list[Any] = []
+        kind: str = "positional"
+        #: Only ``def`` headers accept annotations; ``lambda`` headers do not.
+        annotated: bool = stop == ")"
+        while not self.broken:
+            if self.at(stop):
+                break
+            token: Any = self.token
+            annotation: Any = None
+            if self.at("/"):
+                self.advance()
+                position: int = 0
+                while position < len(params):
+                    if params[position].binding == "positional":
+                        params[position].binding = "positional_only"
+                    position = position + 1
+            elif self.at("*"):
+                self.advance()
+                if self.at(",") or self.at(stop):
+                    kind = "keyword_only"
+                else:
+                    star: Any = self.expect_name()
+                    if annotated and self.accept(":"):
+                        annotation = self.parse_expression()
+                    params.append(
+                        Param(
+                            star.text,
+                            "var_positional",
+                            annotation,
+                            None,
+                            star.line,
+                            star.column,
+                        )
+                    )
+                    kind = "keyword_only"
+            elif self.at("**"):
+                self.advance()
+                star = self.expect_name()
+                if annotated and self.accept(":"):
+                    annotation = self.parse_expression()
+                params.append(
+                    Param(
+                        star.text,
+                        "var_keyword",
+                        annotation,
+                        None,
+                        star.line,
+                        star.column,
+                    )
+                )
+            else:
+                name = self.expect_name().text
+                if annotated and self.accept(":"):
+                    annotation = self.parse_expression()
+                default: Any = None
+                if self.accept("="):
+                    default = self.parse_expression()
+                params.append(
+                    Param(name, kind, annotation, default, token.line, token.column)
+                )
+            if not self.accept(","):
+                break
+        return params
+
+    # ------------------------------------------------------------ expressions
+
+    def parse_expression(self) -> Any:
+        """Parse a conditional expression or a ``lambda``."""
+        token: Any = self.token
+        if token.kind == NAME and token.text == "lambda":
+            return self.parse_lambda()
+        body: Any = self.parse_or()
+        token = self.token
+        if self.broken or token.kind != NAME or token.text != "if":
+            return body
+        self.advance()
+        test: Any = self.parse_or()
+        self.expect("else")
+        orelse: Any = self.parse_expression()
+        return IfExp(test, body, orelse, body.start_line, body.start_column)
+
+    def parse_lambda(self) -> Any:
+        """Parse ``lambda params: body``."""
+        token: Any = self.advance()
+        params: list[Any] = self.parse_params(":")
+        self.expect(":")
+        body: Any = self.parse_expression()
+        return Lambda(params, body, token.line, token.column)
+
+    def parse_or(self) -> Any:
+        """Parse ``and``-expressions joined by ``or``."""
+        first: Any = self.parse_and()
+        token: Any = self.token
+        if self.broken or token.kind != NAME or token.text != "or":
+            return first
+        values: list[Any] = [first]
+        while not self.broken and self.accept("or"):
+            values.append(self.parse_and())
+        return BoolOp("or", values, first.start_line, first.start_column)
+
+    def parse_and(self) -> Any:
+        """Parse ``not``-expressions joined by ``and``."""
+        first: Any = self.parse_not()
+        token: Any = self.token
+        if self.broken or token.kind != NAME or token.text != "and":
+            return first
+        values: list[Any] = [first]
+        while not self.broken and self.accept("and"):
+            values.append(self.parse_not())
+        return BoolOp("and", values, first.start_line, first.start_column)
+
+    def parse_not(self) -> Any:
+        """Parse ``not`` prefixes and comparisons."""
+        token: Any = self.token
+        if token.kind == NAME and token.text == "not":
+            self.advance()
+            operand: Any = self.parse_not()
+            return UnaryOp("not", operand, token.line, token.column)
+        return self.parse_comparison()
+
+    def parse_comparison(self) -> Any:
+        """Parse chained comparisons over binary expressions."""
+        left: Any = self.parse_binary(0)
+        if self.broken:
+            return left
+        ops: list[Any] = []
+        comparators: list[Any] = []
+        while not self.broken:
+            operator: str = self.match_comparison()
+            if operator == "":
+                break
+            ops.append(operator)
+            comparators.append(self.parse_binary(0))
+        if len(ops) == 0:
+            return left
+        return Compare(left, ops, comparators, left.start_line, left.start_column)
+
+    def match_comparison(self) -> str:
+        """Consume a comparison operator, returning its text or ``''``."""
+        token: Any = self.token
+        text: str = token.text
+        if token.kind == OP:
+            if text in COMPARISONS:
+                self.advance()
+                return text
+            return ""
+        if token.kind != NAME:
+            return ""
+        if text == "in":
+            self.advance()
+            return "in"
+        if text == "is":
+            self.advance()
+            if self.accept("not"):
+                return "is not"
+            return "is"
+        if text == "not" and self.ahead("in"):
+            self.advance()
+            self.advance()
+            return "not in"
+        return ""
+
+    def parse_binary(self, level: int) -> Any:
+        """Parse binary operators of rank ``level`` or tighter (precedence climbing)."""
+        left: Any = self.parse_factor()
+        while not self.broken:
+            token: Any = self.token
+            if token.kind != OP:
+                return left
+            text: str = token.text
+            if text not in PRECEDENCE:
+                return left
+            rank: int = PRECEDENCE[text]
+            if rank < level:
+                return left
+            self.advance()
+            right: Any = self.parse_binary(rank + 1)
+            left = BinOp(left, text, right, left.start_line, left.start_column)
+        return left
+
+    def parse_factor(self) -> Any:
+        """Parse unary ``+``/``-``/``~`` prefixes and powers."""
+        token: Any = self.token
+        if token.kind == OP:
+            if token.text == "-" or token.text == "+" or token.text == "~":
+                self.advance()
+                operand: Any = self.parse_factor()
+                return UnaryOp(token.text, operand, token.line, token.column)
+        return self.parse_power()
+
+    def parse_power(self) -> Any:
+        """Parse ``base ** exponent``, which is right associative."""
+        base: Any = self.parse_postfix()
+        token: Any = self.token
+        if self.broken or token.kind != OP or token.text != "**":
+            return base
+        self.advance()
+        exponent: Any = self.parse_factor()
+        return BinOp(base, "**", exponent, base.start_line, base.start_column)
+
+    def parse_postfix(self) -> Any:
+        """Parse an atom followed by calls, subscripts and attributes."""
+        value: Any = self.parse_atom()
+        while not self.broken:
+            token: Any = self.token
+            if token.kind != OP:
+                return value
+            text: str = token.text
+            if text == "(":
+                value = self.parse_call(value)
+            elif text == "[":
+                value = self.parse_subscript(value)
+            elif text == ".":
+                self.advance()
+                name: Any = self.expect_name()
+                value = Attribute(
+                    value, name.text, value.start_line, value.start_column
+                )
+            else:
+                return value
+        return value
+
+    def parse_call(self, func: Any) -> Any:
+        """Parse ``(args, keywords)`` for a call whose callee is ``func``."""
+        self.expect("(")
+        args: list[Any] = []
+        keywords: list[Any] = []
+        while not self.broken and not self.at(")"):
+            token: Any = self.token
+            if self.at("**"):
+                self.advance()
+                keywords.append(
+                    Keyword(None, self.parse_expression(), token.line, token.column)
+                )
+            elif self.at("*"):
+                self.advance()
+                args.append(Starred(self.parse_expression(), token.line, token.column))
+            elif token.kind == NAME and self.ahead("="):
+                self.advance()
+                self.advance()
+                keywords.append(
+                    Keyword(
+                        token.text,
+                        self.parse_expression(),
+                        token.line,
+                        token.column,
+                    )
+                )
+            else:
+                args.append(self.parse_expression())
+            if not self.accept(","):
+                break
+        self.expect(")")
+        return Call(func, args, keywords, func.start_line, func.start_column)
+
+    def parse_subscript(self, value: Any) -> Any:
+        """Parse ``[index]`` or ``[lower:upper:step]`` for ``value``."""
+        self.expect("[")
+        first: Any = self.parse_slice_item()
+        items: list[Any] = [first]
+        while not self.broken and self.accept(","):
+            if self.at("]"):
+                break
+            items.append(self.parse_slice_item())
+        self.expect("]")
+        index: Any = first
+        if len(items) > 1:
+            index = Tuple(items, first.line, first.column)
+        return Subscript(value, index, value.start_line, value.start_column)
+
+    def parse_slice_item(self) -> Any:
+        """Parse one subscript item, which may be a ``lower:upper:step`` slice."""
+        token: Any = self.token
+        lower: Any = None
+        if not self.at(":"):
+            lower = self.parse_expression()
+        if self.broken or not self.at(":"):
+            if lower is None:
+                return Constant(None, token.line, token.column)
+            return lower
+        self.advance()
+        upper: Any = None
+        step: Any = None
+        if not self.at(":") and not self.at("]") and not self.at(","):
+            upper = self.parse_expression()
+        if not self.broken and self.accept(":"):
+            if not self.at("]") and not self.at(","):
+                step = self.parse_expression()
+        return Slice(lower, upper, step, token.line, token.column)
+
+    def parse_atom(self) -> Any:
+        """Parse a literal, a name, a display or a parenthesised expression."""
+        token: Any = self.token
+        kind: str = token.kind
+        if kind == NUMBER:
+            self.advance()
+            return Constant(token.value, token.line, token.column)
+        if kind == STRING:
+            return self.parse_string()
+        if kind == NAME:
+            self.advance()
+            if token.text == "True":
+                return Constant(True, token.line, token.column)
+            if token.text == "False":
+                return Constant(False, token.line, token.column)
+            if token.text == "None":
+                return Constant(None, token.line, token.column)
+            return Name(token.text, token.line, token.column)
+        if kind == OP:
+            text: str = token.text
+            if text == "...":
+                self.advance()
+                return Constant(Ellipsis, token.line, token.column)
+            if text == "(":
+                return self.parse_paren()
+            if text == "[":
+                return self.parse_list_display()
+            if text == "{":
+                return self.parse_brace_display()
+        self.fail("expected an expression but found " + token.describe(), token)
+        return Constant(None, token.line, token.column)
+
+    def parse_string(self) -> Any:
+        """Parse a string literal, joining adjacent pieces like CPython does."""
+        token: Any = self.token
+        value: Any = token.value
+        self.advance()
+        while not self.broken and self.kind() == STRING:
+            value = value + self.token.value
+            self.advance()
+        return Constant(value, token.line, token.column)
+
+    def parse_paren(self) -> Any:
+        """Parse ``()``, ``(expr)`` or ``(a, b)``."""
+        token: Any = self.advance()
+        if self.at(")"):
+            self.advance()
+            return Tuple([], token.line, token.column)
+        first: Any = self.parse_item()
+        if self.broken:
+            return first
+        if not self.at(","):
+            self.expect(")")
+            first.start_line = token.line
+            first.start_column = token.column
+            return first
+        elts: list[Any] = [first]
+        while not self.broken and self.accept(","):
+            if self.at(")"):
+                break
+            elts.append(self.parse_item())
+        self.expect(")")
+        return Tuple(elts, token.line, token.column)
+
+    def parse_list_display(self) -> Any:
+        """Parse ``[a, b]``."""
+        token: Any = self.advance()
+        elts: list[Any] = []
+        while not self.broken and not self.at("]"):
+            elts.append(self.parse_item())
+            if not self.accept(","):
+                break
+        self.expect("]")
+        return List(elts, token.line, token.column)
+
+    def parse_brace_display(self) -> Any:
+        """Parse a ``{...}`` display, deciding between set and dict."""
+        token: Any = self.advance()
+        if self.at("}"):
+            self.advance()
+            return Dict([], [], token.line, token.column)
+        if self.at("**"):
+            return self.parse_dict_body(token, [], [], True)
+        first: Any = self.parse_item()
+        if self.broken:
+            return Dict([], [], token.line, token.column)
+        if self.at(":"):
+            self.advance()
+            return self.parse_dict_body(token, [first], [self.parse_item()], False)
+        elts: list[Any] = [first]
+        while not self.broken and self.accept(","):
+            if self.at("}"):
+                break
+            elts.append(self.parse_item())
+        self.expect("}")
+        return Set(elts, token.line, token.column)
+
+    def parse_dict_body(
+        self, token: Any, keys: list[Any], values: list[Any], pending: bool
+    ) -> Any:
+        """Parse the rest of a dict display; ``pending`` means ``**`` comes first."""
+        while not self.broken:
+            if pending:
+                self.advance()
+                keys.append(None)
+                values.append(self.parse_item())
+                pending = False
+            if not self.accept(","):
+                break
+            if self.at("}"):
+                break
+            if self.at("**"):
+                pending = True
+                continue
+            key: Any = self.parse_item()
+            self.expect(":")
+            keys.append(key)
+            values.append(self.parse_item())
+        self.expect("}")
+        return Dict(keys, values, token.line, token.column)
+
+    def parse_item(self) -> Any:
+        """Parse one list element or call argument, allowing ``*value``."""
+        token: Any = self.token
+        if token.kind == OP and token.text == "*":
+            self.advance()
+            return Starred(self.parse_expression(), token.line, token.column)
+        return self.parse_expression()
+
+    def parse_item_list(self) -> Any:
+        """Parse ``item (',' item)* [',']``, building a ``Tuple`` when needed."""
+        first: Any = self.parse_item()
+        if self.broken or not self.at(","):
+            return first
+        elts: list[Any] = [first]
+        while not self.broken and self.accept(","):
+            if self.at_line_end() or self.at_terminator():
+                break
+            elts.append(self.parse_item())
+        return Tuple(elts, first.line, first.column)
+
+    def at_terminator(self) -> bool:
+        """True when the cursor sits on a token that ends a list."""
+        for candidate in TERMINATORS:
+            if self.at(candidate):
+                return True
+        return False
+
+    def parse_target_item(self) -> Any:
+        """Parse one assignment target, allowing a ``*rest`` element."""
+        token: Any = self.token
+        if token.kind == OP and token.text == "*":
+            self.advance()
+            return Starred(self.parse_postfix(), token.line, token.column)
+        return self.parse_postfix()
+
+    def parse_target(self) -> Any:
+        """Parse an assignment target list of names, attributes and subscripts."""
+        first: Any = self.parse_target_item()
+        if self.broken or not self.at(","):
+            return first
+        elts: list[Any] = [first]
+        while not self.broken and self.accept(","):
+            if self.at("in") or self.at_line_end() or self.at_terminator():
+                break
+            elts.append(self.parse_target_item())
+        return Tuple(elts, first.line, first.column)
+
+
+def parse(source: str, path: str) -> Any:
+    """Tokenise and parse ``source``, returning a :class:`ParseOutcome`."""
+    lexer: Any = Lexer(source, path)
+    tokens: list[Any] = lexer.tokenize()
+    if len(lexer.errors) > 0:
+        return ParseOutcome(Module([]), lexer.errors)
+    parser: Any = Parser(tokens, path)
+    module: Any = parser.parse_module()
+    return ParseOutcome(module, parser.errors)

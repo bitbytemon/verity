@@ -1,0 +1,92 @@
+"""`Any` holding a record: the tag numbers the class, so `isinstance()` reads it.
+
+The prescan numbers every class the module declares, so an instance behind an
+`Any` carries that number as its tag and one handle as its value -- the pair the
+runtime's `VRT_ANY_RECORD + index` stands for.  `isinstance()` of one is
+therefore the same comparison a scalar's is, a base class answers for the classes
+that inherit from it, and a read hands the handle back as the class again.
+
+`run` keeps every value as text, so it refuses the class queries here; the driver
+answers them, which is why this case has no `run` counterpart.
+"""
+
+
+class Node:
+    kind: str
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+
+    def describe(self) -> str:
+        return "node " + self.kind
+
+
+class Constant(Node):
+    value: int
+
+    def __init__(self, value: int) -> None:
+        self.kind = "constant"
+        self.value = value
+
+
+class Add(Node):
+    def __init__(self) -> None:
+        self.kind = "add"
+
+
+def name_of(value: Any) -> str:
+    """Name the class `value` holds, or the scalar it holds instead."""
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, Constant):
+        return "constant"
+    if isinstance(value, Add):
+        return "add"
+    if isinstance(value, Node):
+        return "node"
+    return "other"
+
+
+constant: Constant = Constant(7)
+add: Add = Add()
+holds: Any = constant
+print(str(isinstance(holds, Constant)))
+print(str(isinstance(holds, Node)))
+print(str(isinstance(holds, Add)))
+print(str(isinstance(holds, str)))
+print(name_of(holds))
+
+# The same `Any`, a different record: the tag moved with the value, and the
+# class it left answers false where the class it took answers true.
+holds = add
+print(str(isinstance(holds, Add)))
+print(str(isinstance(holds, Constant)))
+print(str(isinstance(holds, Node)))
+print(name_of(holds))
+
+holds = "text"
+print(name_of(holds))
+holds = 1
+print(name_of(holds))
+
+# A read hands the handle back as the class the annotation names, so a base's
+# field and a base's method both reach a subclass's record.
+boxed: Any = constant
+back: Constant = boxed
+print(back.value)
+print(back.describe())
+as_base: Node = boxed
+print(as_base.kind)
+
+# An instance is always true, and the tag says it is one.
+if boxed:
+    print("truthy")
+
+nodes: list[Any] = []
+nodes.append(constant)
+nodes.append("text")
+print(len(nodes))
+if isinstance(nodes[0], Node):
+    print("record")
+print(name_of(nodes[0]))
+print(name_of(nodes[1]))

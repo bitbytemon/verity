@@ -1,0 +1,62 @@
+# Python interpreter and package build output
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+*.egg
+
+# Local Python environments and tool caches
+.venv/
+venv/
+env/
+.pytest_cache/
+.pytest-tmp/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Verity and native compiler output
+*.vbc
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Node and packaged VS Code extension output
+node_modules/
+npm-debug.log*
+*.vsix
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+/.vscode/
+/.idea/
+/.vs/
+*.swp
+*.swo
+*~
+
+# Generated documentation
+/site/
+/docs/_build/
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp

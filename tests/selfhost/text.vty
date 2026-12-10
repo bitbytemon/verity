@@ -1,0 +1,21 @@
+"""String indexing, slicing, and the text primitives."""
+
+phrase: str = "Verity checks the program"
+print(phrase[0])
+print(phrase[0:6])
+print(phrase[len(phrase) - 7:len(phrase)])
+print(str(len(phrase)))
+print(text_upper(phrase))
+print(text_lower("MIXED Case"))
+print(text_replace(phrase, "the", "a"))
+print("e count = " + str(text_count(phrase, "e")))
+print("starts = " + str(text_startswith(phrase, "Verity")))
+print("ends = " + str(text_endswith(phrase, "program")))
+
+words: int = text_split(phrase, " ")
+print("words = " + str(sequence_len(words)))
+print("second = " + sequence_get(words, 1))
+
+stripped: str = text_rstrip("  padded  ")
+print("[" + stripped + "]")
+print("[" + text_lstrip(stripped) + "]")

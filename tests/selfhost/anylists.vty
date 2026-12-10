@@ -1,0 +1,41 @@
+"""`list[Any]`: one value of every scalar kind, held, read, measured and cleared."""
+
+
+def build(prefix: str) -> list[Any]:
+    """Answer a list holding one value of each scalar kind, in order."""
+    items: list[Any] = []
+    items.append(1)
+    items.append(prefix + "x")
+    items.append(2.5)
+    items.append(True)
+    return items
+
+
+def count(items: list[Any]) -> int:
+    """Answer how many items `items` holds."""
+    return len(items)
+
+
+items: list[Any] = build("p-")
+print(len(items))
+print(items[0])
+print(items[1])
+print(items[2])
+print(items[3])
+print(count(items))
+if items:
+    print("full")
+index: int = 0
+while index < len(items):
+    print(items[index])
+    index = index + 1
+if items[1] == "p-x":
+    print("match")
+if items[0] == 1:
+    print("one")
+items.clear()
+print(len(items))
+if items:
+    print("never")
+else:
+    print("empty")

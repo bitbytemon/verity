@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">V node lockup</title>
+  <path d="M12 0H52A12 12 0 0 1 64 12V52A12 12 0 0 1 52 64H12A12 12 0 0 1 0 52V12A12 12 0 0 1 12 0Z" fill="#071711"/>
+  <path d="M15 14L32 50L49 14" fill="none" stroke="#10B981" stroke-linecap="round" stroke-linejoin="round" stroke-width="7"/>
+  <rect x="10" y="9" width="10" height="10" rx="2" fill="#10B981"/>
+  <rect x="44" y="9" width="10" height="10" rx="2" fill="#10B981"/>
+  <rect x="27" y="45" width="10" height="10" rx="2" fill="#00E676"/>
+</svg>

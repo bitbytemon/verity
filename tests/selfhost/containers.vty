@@ -1,0 +1,31 @@
+"""Buffers, sequences, and tables from the runtime primitives."""
+
+report: int = buffer_new()
+index: int = 0
+while index < 3:
+    buffer_append_line(report, "line " + str(index))
+    index = index + 1
+buffer_append(report, "bytes = " + str(buffer_len(report)))
+print(buffer_text(report))
+
+names: int = sequence_new()
+sequence_push(names, "alpha")
+sequence_push(names, "beta")
+sequence_push(names, "gamma")
+print(sequence_join(names, "-"))
+print("count = " + str(sequence_len(names)))
+sequence_set(names, 1, "BETA")
+index = 0
+while index < sequence_len(names):
+    print(str(index) + ": " + sequence_get(names, index))
+    index = index + 1
+
+ages: int = table_new()
+table_set(ages, "ada", "36")
+table_set(ages, "alan", "41")
+print("ada is " + table_get(ages, "ada"))
+print("has grace = " + str(table_has(ages, "grace")))
+print("size = " + str(table_len(ages)))
+table_delete(ages, "alan")
+print("size after delete = " + str(table_len(ages)))
+print("missing = " + table_get(ages, "alan"))

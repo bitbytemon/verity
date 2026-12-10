@@ -1,0 +1,45 @@
+"""Parameter defaults: filled in at the call, from the def's own literal."""
+
+
+def offset(step: int = 1) -> int:
+    """A defaulted parameter, called with and without its argument."""
+    return step + 10
+
+
+def label(text: str = "x", tag: str = "!") -> str:
+    """Two defaults, so a call can leave out either tail."""
+    return text + tag
+
+
+def widen(value: Any = None) -> str:
+    """`None` is the `Any` default the frontend writes."""
+    if value == None:
+        return "none"
+    return "some"
+
+
+class Point:
+    """A constructor and a method that both default their last parameter."""
+
+    x: int
+
+    def __init__(self, x: int = 3) -> None:
+        self.x = x
+
+    def shifted(self, step: int = 2) -> int:
+        return self.x + step
+
+
+print(offset())
+print(offset(4))
+print(label())
+print(label("a"))
+print(label("a", "?"))
+print(widen())
+print(widen(1))
+
+point: Point = Point()
+print(point.x)
+print(point.shifted())
+print(point.shifted(5))
+print(Point(9).shifted())

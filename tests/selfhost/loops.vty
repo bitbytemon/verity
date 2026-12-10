@@ -1,0 +1,47 @@
+"""`for` over every container the driver lowers, and `in` over all three."""
+
+WORDS: list[str] = []
+MIXED: list[Any] = []
+STOPS: tuple[str, ...] = (";", ",")
+
+
+def fill() -> None:
+    """Give the two module lists their items."""
+    global WORDS, MIXED
+    WORDS.append("alpha")
+    WORDS.append("beta")
+    MIXED.append(1)
+    MIXED.append("two")
+    MIXED.append(3.5)
+    MIXED.append(True)
+
+
+def shared() -> int:
+    """How many stops are also words, walking tuples and lists together."""
+    total: int = 0
+    for stop in STOPS:
+        for word in WORDS:
+            if stop == word:
+                total = total + 1
+    return total
+
+
+fill()
+words: list[str] = []
+words.append("one")
+words.append("two")
+for word in words:
+    print(word)
+for word in WORDS:
+    print(word)
+print("beta" in WORDS)
+print("gamma" in WORDS)
+for item in MIXED:
+    print(item)
+print(1 in MIXED)
+print("two" in MIXED)
+print(shared())
+for stop in STOPS:
+    if stop == ",":
+        continue
+    print(stop)

@@ -1,0 +1,88 @@
+"""A class the driver lowers natively: fields, methods and identity."""
+
+
+class Point:
+    """A point with two integer fields and a couple of methods."""
+
+    x: int
+    y: int
+
+    def __init__(self, x: int, y: int) -> None:
+        self.x = x
+        self.y = y
+
+    def total(self) -> int:
+        return self.x + self.y
+
+    def shift(self, step: int) -> None:
+        self.x = self.x + step
+        self.y = self.y + step
+
+    def label(self) -> str:
+        return str(self.x) + "," + str(self.y)
+
+
+class Label:
+    """A class whose fields are `str`, built from a constructor argument."""
+
+    name: str
+    tag: str
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.tag = name + "!"
+
+    def shout(self) -> str:
+        return text_upper(self.tag)
+
+
+class Pair:
+    """Two points, so one class has to name another in its own fields."""
+
+    first: Point
+    second: Point
+
+    def __init__(self, first: Point, second: Point) -> None:
+        self.first = first
+        self.second = second
+
+    def spread(self) -> int:
+        return self.second.total() - self.first.total()
+
+    def first_point(self) -> Point:
+        return self.first
+
+
+def described(point: Point) -> str:
+    """An instance is always true, and its own methods work through a parameter."""
+    if point:
+        return "live " + point.label()
+    return "unset"
+
+
+p: Point = Point(1, 2)
+print(p.total())
+p.shift(10)
+print(p.x)
+print(p.label())
+print(str(p))
+print(p)
+
+q: Point = Point(1, 2)
+print(p == q)
+print(p == p)
+
+one: Label = Label("ada")
+print(one.shout())
+print(one.name)
+
+pair: Pair = Pair(q, p)
+print(pair.spread())
+print(pair.first_point().total())
+
+print(Point(3, 4).total())
+p.shift(Point(0, 0).total() + 1)
+print(p.label())
+
+print(described(p))
+print(described(Point(0, 0)))

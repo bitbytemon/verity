@@ -1,0 +1,118 @@
+"""The self-hosted pipeline: source -> module -> report -> bytecode.
+
+This is the fourth stage of the bootstrap frontend and the only one the host
+talks to.  It joins the three passes together and exposes them as ``Result``
+values so a failure never escapes as an exception:
+
+* :func:`parse_source` returns ``Ok(Module)`` or ``Err(message)``;
+* :func:`check_source` returns ``Ok(CheckReport)`` or ``Err(message)``;
+* :func:`compile_source` returns ``Ok(CodeObject)`` or ``Err(message)``.
+
+Both checking and lowering run as ``@tactic`` passes inside a
+``verification_scope``, so the machine records every invocation and every
+``scope.require`` call.  The invariants below pin the shape of the payloads the
+pipeline hands back: a report is ``ok`` exactly when it carries no diagnostic,
+and a successful compile always carries a code object.
+"""
+
+from verity.adt import Result, verification_scope
+from verity.bootstrap.ast import parse
+from verity.bootstrap.checker import CheckRequest, analyse, verdict_is_sound
+from verity.bootstrap.compiler import CompileRequest, lower
+from verity.dag import State, invariant, tactic
+from verity.opcodes import CodeObject
+
+
+@invariant
+def pipeline_output_is_usable(state: State) -> bool:
+    """A successful stage verdict is self-consistent and carries a payload."""
+    payload: Any = state.data
+    if not isinstance(payload, Result):
+        return True
+    if payload.is_err:
+        return isinstance(payload.error, str) and len(payload.error) > 0
+    verdict: Any = payload.value
+    if not verdict.ok():
+        return True
+    return verdict.sound()
+
+
+def usable(code: Any) -> bool:
+    """True when ``code`` is a module code object ready for the VM."""
+    if not isinstance(code, CodeObject):
+        return False
+    if code.kind != "module":
+        return False
+    return len(code.instructions) > 0
+
+
+@tactic
+def check_stage(state: State) -> Any:
+    """Run the checking pass as a recorded tactic of this module."""
+    request: Any = state.data
+    checked: Any = analyse(State(CheckRequest(request.module, request.path)))
+    return checked.data
+
+
+@tactic
+def lower_stage(state: State) -> Any:
+    """Run the lowering pass as a recorded tactic of this module."""
+    request: Any = state.data
+    lowered: Any = lower(State(CompileRequest(request.module, request.path)))
+    return lowered.data
+
+
+def parse_source(source: str, path: str) -> Any:
+    """Parse ``source``; return ``Ok(Module)`` or ``Err(message)``."""
+    outcome: Any = parse(source, path)
+    if outcome.ok():
+        return Ok(outcome.module)
+    return Err(outcome.describe())
+
+
+def check_source(source: str, path: str) -> Any:
+    """Type-check ``source``; return ``Ok(CheckReport)`` or ``Err(message)``."""
+    result: Any = Err("check did not run")
+    invariants: list[Any] = [verdict_is_sound]
+    with verification_scope(invariants=invariants, name="check") as scope:
+        parsed: Any = parse_source(source, path)
+        if parsed.is_err:
+            result = Err(parsed.error)
+        else:
+            checked: Any = check_stage(State(CheckRequest(parsed.value, path)))
+            scope.require(checked)
+            verdict: Any = checked.data
+            if verdict.is_err:
+                result = Err(verdict.error)
+            else:
+                result = Ok(verdict.value)
+    return result
+
+
+def compile_source(source: str, path: str) -> Any:
+    """Run the whole pipeline; return ``Ok(CodeObject)`` or ``Err(message)``."""
+    result: Any = Err("pipeline did not run")
+    invariants: list[Any] = [verdict_is_sound, pipeline_output_is_usable]
+    with verification_scope(invariants=invariants, name="frontend") as scope:
+        parsed: Any = parse_source(source, path)
+        if parsed.is_err:
+            result = Err(parsed.error)
+        else:
+            checked: Any = check_stage(State(CheckRequest(parsed.value, path)))
+            scope.require(checked)
+            verdict: Any = checked.data
+            if verdict.is_err:
+                result = Err(verdict.error)
+            else:
+                lowered: Any = lower_stage(State(CompileRequest(parsed.value, path)))
+                scope.require(lowered)
+                compiled: Any = lowered.data
+                if compiled.is_err:
+                    result = Err(compiled.error)
+                else:
+                    outcome: Any = compiled.value
+                    if outcome.ok() and usable(outcome.code):
+                        result = Ok(outcome.code)
+                    else:
+                        result = Err(outcome.describe())
+    return result
